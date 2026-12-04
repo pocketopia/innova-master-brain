@@ -1364,7 +1364,7 @@ async function startServer() {
   // SECURITY: Rate limiting for API routes
   const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 100, // Limit each IP to 100 requests per windowMs
+    max: 5000, // Raised so multi-hour studio/game uploads & polls never 429
     message: {
       error: "Too many requests",
       message: "You have exceeded the rate limit. Please try again later.",
@@ -1377,7 +1377,7 @@ async function startServer() {
   // Stricter rate limiting for authentication routes
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 20, // Limit each IP to 20 auth requests per windowMs
+    max: 500, // Raised for multi-tab studio sessions
     message: {
       error: "Too many authentication attempts",
       message: "You have exceeded the authentication rate limit. Please try again later.",
@@ -1389,7 +1389,7 @@ async function startServer() {
   // Stricter rate limiting for wallet routes
   const walletLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 50, // Limit each IP to 50 wallet requests per windowMs
+    max: 1000, // Raised for active ecosystem sessions
     message: {
       error: "Too many wallet requests",
       message: "You have exceeded the wallet rate limit. Please try again later.",
@@ -1402,8 +1402,6 @@ async function startServer() {
   app.use("/api/identity", authLimiter);
   app.use("/api/auth", authLimiter);
   app.use("/api/wallet", walletLimiter);
-  app.use("/api", apiLimiter);
-  
   // CORS configuration for multi-tenant frontend
   app.use(cors({
     origin: true,
@@ -1411,6 +1409,10 @@ async function startServer() {
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization", "x-tenant-id", "x-user-name", "x-hardware-signature", "x-wallet-address"],
   }));
+
+app.use("/api", apiLimiter);
+  
+  
   
   // Parse JSON bodies
   app.use(express.json({ limit: "25mb" }));
