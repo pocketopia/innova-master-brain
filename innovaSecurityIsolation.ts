@@ -49,10 +49,10 @@ function detectItemPlatform(item: any): string {
 
 function isBryanLegacyMvnUpload(item: any, caller: string): boolean {
   if (!caller.startsWith('BRYAN')) return false;
-  const hay = `${item?.title || ''} ${item?.name || ''} ${item?.artist || ''} ${item?.artistName || ''} ${item?.creatorName || ''}`
+  const hay = `${item?.title || ''} ${item?.name || ''} ${item?.artist || ''} ${item?.artistName || ''} ${item?.creatorName || ''} ${item?.creator || ''}`
     .toLowerCase()
     .replace(/[\s_-]+/g, '');
-  return hay.includes('keelhauled') || hay.includes('nobuffer') || hay.includes('bryanbach');
+  return hay.includes('keelhauled') || hay.includes('nobuffer') || hay.includes('bryanbach') || hay.includes('chasingghosts');
 }
 
 const recentUploads = new Map<string, { plat: string; ts: number }>();
