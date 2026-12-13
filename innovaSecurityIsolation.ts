@@ -1,4 +1,4 @@
-// TypeScript / ESM Multi-Tenant Isolation & Ring Comm Security Routes for Master Brain Engine
+// Sovereign Master Admin + Multi-Tenant Creator Isolation & Ring Comm Security Routes
 import fs from 'fs';
 import path from 'path';
 
@@ -15,6 +15,44 @@ function normPlatform(raw: any): string {
   if (v.includes('hektic') || v.includes('hectic')) return 'hektic';
   if (v.includes('streamshare') || v.includes('stream-share') || v.includes('stream_share')) return 'streamshare';
   return v;
+}
+
+function extractOwner(item: any): string {
+  if (!item || typeof item !== 'object') return '';
+  return normHandle(
+    item.ownerHandle ||
+      item.creatorHandle ||
+      item.submittedBy ||
+      item.uploaderHandle ||
+      item.handle ||
+      item.userHandle ||
+      item.uploadedBy ||
+      item.username ||
+      item.authorHandle ||
+      item.creator ||
+      item.user ||
+      item.owner ||
+      ''
+  );
+}
+
+function detectItemPlatform(item: any): string {
+  if (!item || typeof item !== 'object') return '';
+  const rawId = String(item.id || '').toUpperCase();
+  if (rawId.startsWith('MVN-')) return 'mvn';
+  if (rawId.startsWith('ARC-') || rawId.startsWith('AH-')) return 'archaven';
+  if (rawId.startsWith('HTV-') || rawId.startsWith('HEK-')) return 'hektic';
+  if (rawId.startsWith('KRE-') || rawId.startsWith('KG-')) return 'kreation';
+  if (rawId.startsWith('SS-') || rawId.startsWith('STR-')) return 'streamshare';
+  return normPlatform(item.tenant || item.platform || item.network || item.targetPlatform || item.channel);
+}
+
+function isBryanLegacyMvnUpload(item: any, caller: string): boolean {
+  if (!caller.startsWith('BRYAN')) return false;
+  const hay = `${item?.title || ''} ${item?.name || ''} ${item?.artist || ''} ${item?.artistName || ''} ${item?.creatorName || ''}`
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  return hay.includes('keelhauled') || hay.includes('nobuffer') || hay.includes('bryanbach');
 }
 
 const recentUploads = new Map<string, { plat: string; ts: number }>();
@@ -48,25 +86,29 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
   if (!app || app._innovaSecurityAndIsolationMounted) return;
   app._innovaSecurityAndIsolationMounted = true;
 
-  // 1. Multi-Tenant Firewall Middleware (Isolates Band Wars, Productions, StreamShare, Creator Bank & $INVA Ledger per @HANDLE)
   app.use((req: any, res: any, next: any) => {
+    // Ensure CORS preflight always permits x-user-name & x-tenant-id
+    const reqHdrs = req.headers?.['access-control-request-headers'];
+    if (reqHdrs) {
+      res.header('Access-Control-Allow-Headers', reqHdrs);
+    }
+
     const caller = normHandle(
       req.headers?.['x-user-name'] ||
-      req.query?.handle ||
-      req.query?.user ||
-      req.query?.ownerHandle ||
-      req.body?.ownerHandle ||
-      req.body?.creatorHandle ||
-      req.body?.handle
+        req.query?.handle ||
+        req.query?.user ||
+        req.query?.ownerHandle ||
+        req.body?.ownerHandle ||
+        req.body?.creatorHandle ||
+        req.body?.handle
     );
     req.innovaCallerHandle = caller;
-    const isTicker = caller === 'TICKER' || caller === 'TICKERTWIZTED';
+    const isMasterAdmin = caller === 'TICKER' || caller === 'TICKERTWIZTED';
 
+    // Stamp new POST/PUT uploads with ownerHandle & prevent automatic Hektic TV duplicate cloning
     if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') && req.body && typeof req.body === 'object') {
-      if (caller) {
-        req.body.ownerHandle = `@${caller}`;
-        req.body.creatorHandle = `@${caller}`;
-      }
+      if (caller && !req.body.ownerHandle) req.body.ownerHandle = `@${caller}`;
+      if (caller && !req.body.creatorHandle) req.body.creatorHandle = `@${caller}`;
       if (req.body.platform) req.body.platform = normPlatform(req.body.platform) || req.body.platform;
       req.body.alsoPublishToHektic = false;
       req.body.syndicateToHektic = false;
@@ -87,42 +129,98 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
     }
 
     const reqPath = String(req.path || '');
-    const isPublic = req.query && (req.query.public === 'true' || req.query.scope === 'public');
-    const isPrivateRoute =
-      /^\/api\/(content|media|vault|submissions|productions|projects|streamshare|studio|my-content|uploads|bank|payout|payouts|ledger|wallet|balance|transactions)\b/i.test(reqPath) &&
-      !isPublic;
+    const isFinanceRoute = /^\/api\/(bank|ach|payout|payouts|ledger|inva|wallet|balance|transactions)\b/i.test(reqPath);
+    const isContentOrStudioRoute =
+      /^\/api\/(content|media|vault|submissions|productions|projects|streamshare|studio|my-content|uploads)\b/i.test(reqPath);
 
-    if (req.method === 'GET' && isPrivateRoute) {
+    if (req.method === 'GET' && (isFinanceRoute || isContentOrStudioRoute)) {
       const origJson = res.json.bind(res);
-      const reqPlat = normPlatform(req.query?.tenant || req.query?.platform || req.query?.network || req.query?.app);
+      const reqPlat = normPlatform(
+        req.query?.tenant || req.query?.platform || req.query?.network || req.query?.app || req.headers?.['x-tenant-id']
+      );
+      const origin = String(req.headers?.origin || req.headers?.referer || '').toLowerCase();
+      const isCreatorDashboard =
+        origin.includes('innovaecosystems.com') ||
+        origin.includes('innova-universal-dashboard') ||
+        origin.includes('localhost:') ||
+        req.query?.scope === 'creator';
+      const isExplicitPublic = req.query?.public === 'true' || req.query?.scope === 'public';
 
       res.json = (payload: any) => {
+        const responseTenant = normPlatform(payload?.tenant) || reqPlat;
+
         const cleanArr = (arr: any[]) => {
-          const owned = arr.filter((item) => {
+          const filtered = arr.filter((item) => {
             if (!item || typeof item !== 'object') return false;
-            const titleNorm = String(item.title || item.name || item.projectName || '').toLowerCase().replace(/[\s_-]+/g, '');
-            if ((titleNorm.includes('bandwars') || titleNorm.includes('bandwar')) && !isTicker) return false;
-            const owner = normHandle(
-              item.ownerHandle || item.creatorHandle || item.handle || item.userHandle || item.uploadedBy || item.creator || item.user || item.owner
-            );
-            if (!caller || owner !== caller) return false;
-            const itemPlat = normPlatform(item.tenant || item.tenant || item.platform || item.network || item.targetPlatform || item.channel);
-            if (reqPlat && itemPlat && itemPlat !== reqPlat) return false;
+
+            const itemPlat = detectItemPlatform(item);
+            // Enforce platform boundary if item carries an explicit platform tag/ID prefix
+            if (responseTenant && itemPlat && itemPlat !== responseTenant) return false;
+
+            // 1. Finance & StreamShare routes are ALWAYS strictly isolated
+            if (isFinanceRoute) {
+              const owner = extractOwner(item);
+              if (isMasterAdmin && !owner) return true;
+              return Boolean(caller && owner === caller);
+            }
+
+            if (responseTenant === 'streamshare' || /^\/api\/streamshare\b/i.test(reqPath)) {
+              const owner = extractOwner(item);
+              if (isMasterAdmin) return !owner || owner === caller || true;
+              return Boolean(caller && owner === caller);
+            }
+
+            // 2. SOVEREIGN MASTER ADMIN (@TICKER): Sees 100% of pending approvals, past uploads, Yak Nasty, Bryan's uploads & Band Wars!
+            if (isMasterAdmin && !isExplicitPublic) {
+              return true;
+            }
+
+            // 3. NON-ADMIN CREATOR ON UNIVERSAL DASHBOARD (@BRYAN, @KELSHAD_GAMES, etc.): Strict private studio isolation!
+            if (isCreatorDashboard && !isExplicitPublic) {
+              const titleNorm = String(item.title || item.name || item.projectName || '').toLowerCase().replace(/[\s_-]+/g, '');
+              if (titleNorm.includes('bandwars') || titleNorm.includes('bandwar')) return false;
+              const owner = extractOwner(item);
+              if (caller && owner && owner === caller) return true;
+              if (!owner && caller && isBryanLegacyMvnUpload(item, caller)) return true;
+              return false;
+            }
+
+            // 4. PUBLIC STREAMING / VIEWER APPS (or ?public=true): Return approved/published catalog, hide unapproved drafts/pending
+            const st = String(item.status || item.approvalStatus || '').trim().toLowerCase();
+            if (st === 'pending' || st === 'pending_review' || st === 'draft' || st === 'rejected') {
+              return false;
+            }
             return true;
           });
 
+          // Deduplicate exact IDs & suppress auto-cloned Hektic copies when viewing non-Hektic tenants
+          const seenIds = new Set<string>();
           const primaryTitles = new Set<string>();
-          for (const item of owned) {
-            const p = normPlatform(item.tenant || item.platform || item.network || item.targetPlatform);
+          for (const item of filtered) {
+            const p = detectItemPlatform(item) || responseTenant;
             const t = String(item.title || item.name || '').trim().toLowerCase();
             if (p && p !== 'hektic' && t) primaryTitles.add(t);
           }
-          return owned.filter((item) => {
-            const p = normPlatform(item.tenant || item.platform || item.network || item.targetPlatform);
+
+          const outList: any[] = [];
+          for (const item of filtered) {
+            const idKey = String(item.id || item._id || '');
+            if (idKey) {
+              if (seenIds.has(idKey)) continue;
+              seenIds.add(idKey);
+            }
+            const p = detectItemPlatform(item) || responseTenant;
             const t = String(item.title || item.name || '').trim().toLowerCase();
-            if (p === 'hektic' && t && primaryTitles.has(t) && reqPlat !== 'hektic') return false;
-            return true;
-          });
+            if (p === 'hektic' && t && primaryTitles.has(t) && responseTenant !== 'hektic') continue;
+
+            // Stamp tenant from collection response if missing so frontend knows which collection it came from
+            if (payload?.tenant && !item.tenant) {
+              outList.push({ ...item, tenant: payload.tenant });
+            } else {
+              outList.push(item);
+            }
+          }
+          return outList;
         };
 
         if (Array.isArray(payload)) return origJson(cleanArr(payload));
@@ -131,9 +229,9 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
           for (const k of ['content', 'media', 'vault', 'submissions', 'productions', 'projects', 'files', 'assets', 'items', 'videos', 'tracks', 'episodes', 'films', 'games', 'series', 'transactions', 'entries', 'ledger']) {
             if (Array.isArray(out[k])) out[k] = cleanArr(out[k]);
           }
-          if (/^\/api\/(bank|payout|payouts|ledger|wallet|balance)\b/i.test(reqPath)) {
-            const singleOwner = normHandle(out.ownerHandle || out.creatorHandle || out.handle || out.owner);
-            if (!caller || (singleOwner && singleOwner !== caller) || (!singleOwner && !isTicker)) {
+          if (isFinanceRoute) {
+            const singleOwner = extractOwner(out);
+            if (!caller || (singleOwner && singleOwner !== caller) || (!singleOwner && !isMasterAdmin)) {
               return origJson({
                 ok: true,
                 ownerHandle: caller ? `@${caller}` : '',
@@ -158,7 +256,7 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
     next();
   });
 
-  // 2. Ring Comm Hardware Chip Identity, Cross-Laptop Recovery & Legal Consent Audit Endpoints
+  // Ring Comm Security, Anti-Squatting & Legal Audit Endpoints
   app.post('/api/identity/sync', (req: any, res: any) => {
     const b = req.body || {};
     const handle = normHandle(b.handle || req.headers?.['x-user-name']);
