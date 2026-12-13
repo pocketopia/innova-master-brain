@@ -1324,6 +1324,16 @@ function getMockContentForTenant(_tenantId: string | undefined): unknown[] {
 
 async function startServer() {
   const app = express();
+
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', req.headers.origin || '*');
+  res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.header('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'Content-Type, Authorization, x-user-name, x-tenant-id');
+  res.header('Access-Control-Allow-Credentials', 'true');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
   const PORT = Number(process.env.PORT) || 3005;
   
   // Initialize services

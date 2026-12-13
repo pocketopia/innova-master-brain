@@ -103,7 +103,7 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
         req.body?.handle
     );
     req.innovaCallerHandle = caller;
-    const isMasterAdmin = caller === 'TICKER' || caller === 'TICKERTWIZTED';
+    const isMasterAdmin = caller === 'TICKER' || caller.replace(/[._-]/g, '') === 'TICKERTWIZTED';
 
     // Stamp new POST/PUT uploads with ownerHandle & prevent automatic Hektic TV duplicate cloning
     if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') && req.body && typeof req.body === 'object') {
