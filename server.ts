@@ -1,3 +1,4 @@
+import { mountInnovaSecurityAndTenantIsolation } from './innovaSecurityIsolation.js';
 /**
  * =============================================================================
  * INNOVA MASTER BRAIN ENGINE - Production Server
@@ -1416,6 +1417,7 @@ app.use("/api", apiLimiter);
   
   // Parse JSON bodies
   app.use(express.json({ limit: "25mb" }));
+mountInnovaSecurityAndTenantIsolation(app);
   
   // Request logging middleware
   app.use((req: Request, res: Response, next: NextFunction) => {
