@@ -181,7 +181,7 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
               if (titleNorm.includes('bandwars') || titleNorm.includes('bandwar')) return false;
               const owner = extractOwner(item);
               if (caller && owner && owner === caller) return true;
-              if (!owner && caller && isBryanLegacyMvnUpload(item, caller)) return true;
+              if (!item.ownerHandle && caller && isBryanLegacyMvnUpload(item, caller)) return true;
               return false;
             }
 
