@@ -17,6 +17,64 @@ function normPlatform(raw: any): string {
   return v;
 }
 
+function canonHandle(raw: any): string {
+  return normHandle(raw).replace(/[._-]/g, '');
+}
+
+function isTickerCanon(c: string): boolean {
+  return c === 'TICKER' || c === 'TICKERTWIZTED';
+}
+
+function isBryanCanon(c: string): boolean {
+  return c === 'BRYANBACH' || c === 'BRYAN';
+}
+
+function isYakCanon(c: string): boolean {
+  return c === 'YAKNASTYTHATNILLA' || c === 'YAKNASTY' || c === 'YAK';
+}
+
+function doesItemBelongToCaller(item: any, callerRaw: string, responseTenant: string): boolean {
+  const callerC = canonHandle(callerRaw);
+  if (!callerC) return false;
+
+  const explicitHandleRaw =
+    item?.ownerHandle ||
+    item?.creatorHandle ||
+    item?.submittedBy ||
+    item?.uploaderHandle ||
+    item?.handle ||
+    item?.userHandle ||
+    item?.uploadedBy ||
+    '';
+
+  const fallbackOwnerRaw =
+    explicitHandleRaw ||
+    item?.developerHandle ||
+    item?.username ||
+    item?.authorHandle ||
+    item?.creator ||
+    item?.developer ||
+    item?.user ||
+    item?.owner ||
+    '';
+
+  const ownerC = canonHandle(fallbackOwnerRaw);
+
+  if (ownerC && ownerC === callerC) return true;
+  if (isTickerCanon(callerC) && isTickerCanon(ownerC)) return true;
+  if (!explicitHandleRaw && isTickerCanon(callerC) && (ownerC === 'CRYPTAMNESIA' || canonHandle(item?.title) === 'FOLIEADEUX')) return true;
+
+  if (isBryanCanon(callerC) && (isBryanCanon(ownerC) || (!explicitHandleRaw && isBryanLegacyMvnUpload(item, callerRaw)))) return true;
+  if (isYakCanon(callerC) && isYakCanon(ownerC)) return true;
+
+  if (responseTenant === 'streamshare' && item?.clientHandle) {
+    const clientC = canonHandle(item.clientHandle);
+    if (clientC && (clientC === callerC || (isTickerCanon(callerC) && isTickerCanon(clientC)))) return true;
+  }
+
+  return false;
+}
+
 function extractOwner(item: any): string {
   if (!item || typeof item !== 'object') return '';
   return normHandle(
@@ -164,25 +222,24 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
               return Boolean(caller && owner === caller);
             }
 
+            const isGodModeRequest =
+              isMasterAdmin &&
+              (String(req.query?.scope || '').toLowerCase() === 'godmode' ||
+                String(req.headers?.['x-admin-scope'] || '').toLowerCase() === 'godmode');
+
             if (responseTenant === 'streamshare' || /^\/api\/streamshare\b/i.test(reqPath)) {
-              const owner = extractOwner(item);
-              if (isMasterAdmin) return !owner || owner === caller || true;
-              return Boolean(caller && owner === caller);
+              if (isGodModeRequest && !isExplicitPublic) return true;
+              return doesItemBelongToCaller(item, caller, 'streamshare');
             }
 
-            // 2. SOVEREIGN MASTER ADMIN (@TICKER): Sees 100% of pending approvals, past uploads, Yak Nasty, Bryan's uploads & Band Wars!
-            if (isMasterAdmin && !isExplicitPublic) {
+            // 2. GOD MODE CONSOLE ONLY (@TICKER + explicit scope=godmode): Global moderation queue visibility
+            if (isGodModeRequest && !isExplicitPublic) {
               return true;
             }
 
-            // 3. NON-ADMIN CREATOR ON UNIVERSAL DASHBOARD (@BRYAN, @KELSHAD_GAMES, etc.): Strict private studio isolation!
-            if (isCreatorDashboard && !isExplicitPublic) {
-              const titleNorm = String(item.title || item.name || item.projectName || '').toLowerCase().replace(/[\s_-]+/g, '');
-              if (titleNorm.includes('bandwars') || titleNorm.includes('bandwar')) return false;
-              const owner = extractOwner(item);
-              if (caller && owner && owner === caller) return true;
-              if (!item.ownerHandle && caller && isBryanLegacyMvnUpload(item, caller)) return true;
-              return false;
+            // 3. PERSONAL CREATOR DASHBOARDS (ALL USERS INCLUDING @TICKER): Strict private studio isolation!
+            if ((isCreatorDashboard || Boolean(caller)) && !isExplicitPublic) {
+              return doesItemBelongToCaller(item, caller, responseTenant);
             }
 
             // 4. PUBLIC STREAMING / VIEWER APPS (or ?public=true): Return approved/published catalog, hide unapproved drafts/pending
