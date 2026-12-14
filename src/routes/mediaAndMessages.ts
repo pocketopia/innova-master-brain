@@ -227,6 +227,17 @@ router.get("/messages", async (req: Request, res: Response) => {
   try {
     const rawHandle = String(req.query.handle || req.headers["x-user-name"] || "").trim().toUpperCase();
     const handle = rawHandle ? (rawHandle.startsWith("@") ? rawHandle : `@${rawHandle}`) : "";
+    const reqTenant = String(req.query.tenant || req.headers["x-tenant-id"] || "").trim().toLowerCase();
+    const isHekticPublicChat = reqTenant === "hektictv" || reqTenant === "hektic";
+    const isGodModeMsg =
+      (handle === "@TICKER" || handle === "@TICKERTWIZTED") &&
+      String(req.query.scope || req.headers["x-admin-scope"] || "").toLowerCase() === "godmode";
+
+    if (!handle && !isHekticPublicChat) {
+      res.json({ messages: [] });
+      return;
+    }
+
     const channelFilter = String(req.query.channel || "").trim();
     const projectIdFilter = String(req.query.projectId || "").trim();
 
@@ -236,16 +247,17 @@ router.get("/messages", async (req: Request, res: Response) => {
     const list = snap.docs
       .map((d) => ({ id: d.id, ...d.data() } as any))
       .filter((m) => {
+        if (isHekticPublicChat) {
+          return String(m.tenant || "").toLowerCase() === "hektictv" || m.channel === "live_chat";
+        }
         if (channelFilter && m.channel !== channelFilter) return false;
         if (projectIdFilter && m.projectId !== projectIdFilter) return false;
-        if (handle && handle !== "@TICKER" && handle !== "@ADMIN") {
-          return (
-            String(m.from || "").toUpperCase() === handle ||
-            String(m.to || "").toUpperCase() === handle ||
-            String(m.to || "").toUpperCase() === "@ALL"
-          );
-        }
-        return true;
+        if (isGodModeMsg) return true;
+        return (
+          String(m.from || "").toUpperCase() === handle ||
+          String(m.to || "").toUpperCase() === handle ||
+          String(m.to || "").toUpperCase() === "@ALL"
+        );
       });
 
     res.json({ messages: list });
@@ -399,6 +411,18 @@ router.post("/media/extract-kreation-zip", async (req: Request, res: Response) =
       const [downloaded] = await bucket.file(objectPath).download();
       zipBuffer = downloaded;
     } else {
+      let parsedZipUrl: URL;
+      try {
+        parsedZipUrl = new URL(zipUrl);
+      } catch {
+        res.status(400).json({ error: "Invalid zipUrl format" });
+        return;
+      }
+      const allowedZipHosts = ["storage.googleapis.com", "firebasestorage.googleapis.com", "innova-master-brain-api.onrender.com"];
+      if (parsedZipUrl.protocol !== "https:" || !allowedZipHosts.includes(parsedZipUrl.hostname.toLowerCase())) {
+        res.status(400).json({ error: "zipUrl must originate from Innova Cloud Storage HTTPS CDN" });
+        return;
+      }
       const resp = await fetch(zipUrl);
       if (!resp.ok) throw new Error(`Failed fetching zip archive (${resp.status})`);
       zipBuffer = Buffer.from(await resp.arrayBuffer());

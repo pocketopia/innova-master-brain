@@ -42,7 +42,7 @@ router.post("/authorize", async (req: Request, res: Response) => {
     res.status(200).json({
       device_code: deviceCode,
       user_code: userCode,
-      verification_uri: "https://innova-universal-dashboard.vercel.app/?activate=" + encodeURIComponent(userCode),
+      verification_uri: "https://innovaecosystems.com/?activate=" + encodeURIComponent(userCode),
       expires_in: 900,
       interval: 4,
     });

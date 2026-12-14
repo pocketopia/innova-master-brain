@@ -197,12 +197,14 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
         req.query?.tenant || req.query?.platform || req.query?.network || req.query?.app || req.headers?.['x-tenant-id']
       );
       const origin = String(req.headers?.origin || req.headers?.referer || '').toLowerCase();
+      const scopeParam = String(req.query?.scope || req.headers?.['x-admin-scope'] || '').trim().toLowerCase();
+      const isExplicitPublic = req.query?.public === 'true' || scopeParam === 'public';
       const isCreatorDashboard =
-        origin.includes('innovaecosystems.com') ||
-        origin.includes('innova-universal-dashboard') ||
-        origin.includes('localhost:') ||
-        req.query?.scope === 'creator';
-      const isExplicitPublic = req.query?.public === 'true' || req.query?.scope === 'public';
+        !isExplicitPublic &&
+        (scopeParam === 'creator' ||
+          (scopeParam === 'godmode' && !isMasterAdmin) ||
+          (scopeParam !== 'godmode' &&
+            (origin.includes('innovaecosystems.com') || origin.includes('innova-universal-dashboard'))));
 
       res.json = (payload: any) => {
         const responseTenant = normPlatform(payload?.tenant) || reqPlat;
@@ -222,32 +224,27 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
               return Boolean(caller && owner === caller);
             }
 
-            const isGodModeRequest =
-              isMasterAdmin &&
-              (String(req.query?.scope || '').toLowerCase() === 'godmode' ||
-                String(req.headers?.['x-admin-scope'] || '').toLowerCase() === 'godmode');
+            const isGodModeRequest = isMasterAdmin && scopeParam === 'godmode' && !isExplicitPublic;
 
-            if (responseTenant === 'streamshare' || /^\/api\/streamshare\b/i.test(reqPath)) {
-              if (isGodModeRequest && !isExplicitPublic) return true;
-              return doesItemBelongToCaller(item, caller, 'streamshare');
-            }
-
-            // 2. GOD MODE CONSOLE ONLY (@TICKER + explicit scope=godmode): Global moderation queue visibility
-            if (isGodModeRequest && !isExplicitPublic) {
+            // 2. GOD MODE CONSOLE ONLY (@TICKER + scope=godmode): Full multi-tenant moderation queue visibility
+            if (isGodModeRequest) {
               return true;
             }
 
-            // 3. PERSONAL CREATOR DASHBOARDS (ALL USERS INCLUDING @TICKER): Strict private studio isolation!
-            if ((isCreatorDashboard || Boolean(caller)) && !isExplicitPublic) {
+            // 3. PERSONAL CREATOR DASHBOARDS (Universal Dashboard / scope=creator for ALL users including @TICKER): Strict private studio isolation!
+            if (isCreatorDashboard) {
               return doesItemBelongToCaller(item, caller, responseTenant);
             }
 
-            // 4. PUBLIC STREAMING / VIEWER APPS (or ?public=true): Return approved/published catalog, hide unapproved drafts/pending
-            const st = String(item.status || item.approvalStatus || '').trim().toLowerCase();
-            if (st === 'pending' || st === 'pending_review' || st === 'draft' || st === 'rejected') {
-              return false;
+            // 4. STREAMSHARE CONSUMER / TV VIEWER APP: Allow approved/delivered items for Friend Share Pass & @CLIENT vault unlocking (clientEmail stripped below)
+            if (responseTenant === 'streamshare' || /^\/api\/streamshare\b/i.test(reqPath)) {
+              const sst = String(item.status || 'approved').trim().toLowerCase();
+              return ['approved', 'live', 'published', 'delivered'].includes(sst);
             }
-            return true;
+
+            // 5. CONSUMER STREAMING & TV APPS (Kreation, MVN, ArcHaven, HekticTV): Strictly serve approved/live catalog ONLY (even when viewer sends x-user-name)
+            const st = String(item.status || item.approvalStatus || '').trim().toLowerCase();
+            return ['approved', 'live', 'published', 'syndicated', 'active'].includes(st);
           });
 
           // Deduplicate exact IDs & suppress auto-cloned Hektic copies when viewing non-Hektic tenants
@@ -270,11 +267,13 @@ export function mountInnovaSecurityAndTenantIsolation(app: any) {
             const t = String(item.title || item.name || '').trim().toLowerCase();
             if (p === 'hektic' && t && primaryTitles.has(t) && responseTenant !== 'hektic') continue;
 
-            // Stamp tenant from collection response if missing so frontend knows which collection it came from
-            if (payload?.tenant && !item.tenant) {
-              outList.push({ ...item, tenant: payload.tenant });
+            const safeItem = (!isCreatorDashboard && !(isMasterAdmin && scopeParam === 'godmode') && item.clientEmail)
+              ? { ...item, clientEmail: undefined }
+              : item;
+            if (payload?.tenant && !safeItem.tenant) {
+              outList.push({ ...safeItem, tenant: payload.tenant });
             } else {
-              outList.push(item);
+              outList.push(safeItem);
             }
           }
           return outList;

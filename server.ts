@@ -1119,14 +1119,17 @@ function createApiRoutes(
       }
 
       const contentId = req.body.id || `${tenantId.toUpperCase().slice(0, 4)}-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const isOperator = /^@?TICKER(TWIZTED)?$/i.test(userId);
+      const cleanAuthUser = String(userId || "").trim().replace(/^@+/, "").toUpperCase();
+      const authHandle = `@${cleanAuthUser}`;
+      const cleanCanon = cleanAuthUser.replace(/[._-]/g, "");
+      const isOperator = cleanCanon === "TICKER" || cleanCanon === "TICKERTWIZTED";
       const requestedStatus = String(req.body.status || "").toLowerCase();
       const initialStatus =
-        isOperator && (requestedStatus === "approved" || requestedStatus === "live")
+        isOperator && ["approved", "live", "syndicated", "published"].includes(requestedStatus)
           ? "approved"
-          : tenantId === "StreamShare" && req.body.handshakeCode && !req.body.isPublicShowcase
-            ? "delivered"
-            : req.body.status || "pending";
+          : tenantId === "StreamShare"
+            ? (requestedStatus === "delivered" || (req.body.handshakeCode && !req.body.isPublicShowcase) ? "delivered" : "approved")
+            : "pending";
 
       const now = new Date().toISOString();
       const newItem = {
@@ -1134,8 +1137,10 @@ function createApiRoutes(
         id: contentId,
         tenant: tenantId,
         tenantId,
-        creator: req.body.creator || userId,
-        submittedBy: userId,
+        creator: req.body.creator || authHandle,
+        submittedBy: authHandle,
+        ownerHandle: authHandle,
+        creatorHandle: authHandle,
         status: initialStatus,
         createdAt: req.body.createdAt || now,
         updatedAt: now,
@@ -1162,8 +1167,24 @@ function createApiRoutes(
   );
 
   router.patch("/content/:id/status", async (req: Request, res: Response) => {
+    const rawCaller = String(req.headers["x-user-name"] || req.query.handle || "")
+      .trim()
+      .replace(/^@+/, "")
+      .replace(/[._-]/g, "")
+      .toUpperCase();
+    if (rawCaller !== "TICKER" && rawCaller !== "TICKERTWIZTED") {
+      res.status(403).json({ error: "Forbidden: Only Sovereign Master Admin (@TICKER) can update approval status" });
+      return;
+    }
+
     const targetId = req.params.id;
-    const nextStatus = String(req.body?.status || "approved");
+    const rawStatus = String(req.body?.status || "approved").trim().toLowerCase();
+    const nextStatus = ["approved", "live", "syndicated", "published", "active"].includes(rawStatus)
+      ? "approved"
+      : ["rejected", "declined", "denied", "terminated", "issue"].includes(rawStatus)
+        ? "rejected"
+        : rawStatus;
+
     try {
       const fsDb = getFirestore();
       const docRef = fsDb.collection("ecosystem_content").doc(targetId);
@@ -1183,9 +1204,35 @@ function createApiRoutes(
   });
 
   router.delete("/content/:id", async (req: Request, res: Response) => {
+    const rawCaller = String(req.headers["x-user-name"] || req.query.handle || "")
+      .trim()
+      .replace(/^@+/, "")
+      .replace(/[._-]/g, "")
+      .toUpperCase();
+    if (!rawCaller) {
+      res.status(401).json({ error: "Authentication required to delete content" });
+      return;
+    }
+    const isMasterAdmin = rawCaller === "TICKER" || rawCaller === "TICKERTWIZTED";
     try {
       const fsDb = getFirestore();
-      await fsDb.collection("ecosystem_content").doc(req.params.id).delete();
+      const docRef = fsDb.collection("ecosystem_content").doc(req.params.id);
+      const snap = await docRef.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: "Content item not found" });
+        return;
+      }
+      const data = snap.data() || {};
+      const docOwner = String(data.ownerHandle || data.submittedBy || data.creatorHandle || data.creator || "")
+        .trim()
+        .replace(/^@+/, "")
+        .replace(/[._-]/g, "")
+        .toUpperCase();
+      if (!isMasterAdmin && (!docOwner || docOwner !== rawCaller)) {
+        res.status(403).json({ error: "Forbidden: You can only delete your own submissions" });
+        return;
+      }
+      await docRef.delete();
       res.json({ success: true, deletedId: req.params.id });
     } catch (err) {
       res.status(500).json({ error: "Failed deleting content item" });
@@ -1418,7 +1465,7 @@ app.use((req, res, next) => {
     origin: true,
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-tenant-id", "x-user-name", "x-hardware-signature", "x-wallet-address"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-tenant-id", "x-user-name", "x-hardware-signature", "x-wallet-address", "x-admin-scope"],
   }));
 
 app.use("/api", apiLimiter);

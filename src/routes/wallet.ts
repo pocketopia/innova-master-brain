@@ -213,15 +213,16 @@ router.get('/balance/:walletAddress', (req: Request, res: Response) => {
 
 router.post('/mint', (req: Request, res: Response) => {
   const { amount, walletAddress, paymentMethod } = req.body;
+  const numAmount = Number(amount);
   
-  if (!amount || !walletAddress) {
-    return res.status(400).json({ error: 'Amount and wallet address required' });
+  if (!Number.isFinite(numAmount) || numAmount <= 0 || !walletAddress) {
+    return res.status(400).json({ error: 'Positive numeric amount and wallet address required' });
   }
 
   // Simulate banking/Stripe processing delay
   setTimeout(() => {
     const userState = getOrCreateUserState(walletAddress);
-    const newBalance = userState.balance + amount;
+    const newBalance = userState.balance + numAmount;
     
     // Update the ledger with new balance
     updateUserState(walletAddress, { balance: newBalance });
@@ -238,18 +239,22 @@ router.post('/mint', (req: Request, res: Response) => {
 
 router.post('/spend', (req: Request, res: Response) => {
   const { amount, walletAddress, txType, recipient, details } = req.body;
+  const numAmount = Number(amount);
   
-  if (!amount || !walletAddress || !txType) {
-    return res.status(400).json({ error: 'Amount, wallet address, and transaction type required' });
+  if (!Number.isFinite(numAmount) || numAmount <= 0 || !walletAddress || !txType) {
+    return res.status(400).json({ error: 'Positive numeric amount, wallet address, and transaction type required' });
   }
 
-  // TREASURY ADMIN: Case-insensitive admin check for airdrops
-  const requester = (req.headers['x-user-name'] || '').toString().toUpperCase();
-  
-  // TREASURY ADMIN: If Admin is airdropping, bypass all balance checks and mint the tokens!
-  if (requester === '@TICKER' || txType === 'creator_boost') {
+  // TREASURY ADMIN: Strict Master Admin verification for creator_boost / founder grants
+  const cleanRequester = String(req.headers['x-user-name'] || '').trim().replace(/^@+/, '').replace(/[._-]/g, '').toUpperCase();
+  const isTreasuryAdmin = cleanRequester === 'TICKER' || cleanRequester === 'TICKERTWIZTED';
+
+  if (txType === 'creator_boost') {
+    if (!isTreasuryAdmin) {
+      return res.status(403).json({ error: 'Forbidden: Only Sovereign Master Admin (@TICKER) can dispatch treasury grants' });
+    }
     const userState = getOrCreateUserState(walletAddress);
-    const newBalance = userState.balance + amount;
+    const newBalance = userState.balance + numAmount;
     
     // Update the ledger with the minted tokens
     updateUserState(walletAddress, { balance: newBalance });
@@ -270,7 +275,7 @@ router.post('/spend', (req: Request, res: Response) => {
     const tierInfo = getMVNTierInfo(txType);
     const requiredAmount = tierInfo.invaCost;
     
-    if (amount !== requiredAmount) {
+    if (numAmount !== requiredAmount) {
       return res.status(400).json({
         error: 'Invalid subscription amount',
         expected: requiredAmount,
@@ -282,11 +287,11 @@ router.post('/spend', (req: Request, res: Response) => {
     
     const userState = getOrCreateUserState(walletAddress);
     
-    if (userState.balance < amount) {
+    if (userState.balance < numAmount) {
       return res.status(400).json({ error: 'Insufficient $INVA balance for subscription', currentBalance: userState.balance, required: amount });
     }
     
-    const newBalance = userState.balance - amount;
+    const newBalance = userState.balance - numAmount;
     updateUserState(walletAddress, { balance: newBalance });
     
     console.log(`[SUBSCRIPTION] ${txType} activated for ${walletAddress} (${tierInfo.billingCycle})`);
@@ -307,12 +312,12 @@ router.post('/spend', (req: Request, res: Response) => {
 
   const userState = getOrCreateUserState(walletAddress);
   
-  if (userState.balance < amount) {
+  if (userState.balance < numAmount) {
     return res.status(400).json({ error: 'Insufficient $INVA balance', currentBalance: userState.balance });
   }
 
   // Deduct the tokens
-  const newBalance = userState.balance - amount;
+  const newBalance = userState.balance - numAmount;
   updateUserState(walletAddress, { balance: newBalance });
   
   // Log the specific SaaS / Eco-commerce transaction
