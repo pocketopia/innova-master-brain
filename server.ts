@@ -1,3 +1,4 @@
+import { attachRingCommAuth, innovaStrictCorsMiddleware, requireRingCommAuth, requireMasterAdminAuth } from "./src/security/ringCommAuth";
 import { mountInnovaSecurityAndTenantIsolation } from './innovaSecurityIsolation.js';
 /**
  * =============================================================================
@@ -1085,11 +1086,11 @@ function createApiRoutes(
   });
 
   router.post("/content",
-    decentralizedIdentityMiddleware,
+    requireRingCommAuth,
     aiModerationMiddleware,
     async (req: Request, res: Response) => {
       const tenantId = req.tenant?.id;
-      const userId = req.identity?.userName;
+      const userId = req.ringCommAuth?.sub || req.identity?.userName;
 
       if (!tenantId) {
         res.status(400).json({ error: "Tenant context required" });
@@ -1122,7 +1123,7 @@ function createApiRoutes(
       const cleanAuthUser = String(userId || "").trim().replace(/^@+/, "").toUpperCase();
       const authHandle = `@${cleanAuthUser}`;
       const cleanCanon = cleanAuthUser.replace(/[._-]/g, "");
-      const isOperator = cleanCanon === "TICKER" || cleanCanon === "TICKERTWIZTED";
+      const isOperator = Boolean(req.ringCommAuth?.isMasterAdmin);
       const requestedStatus = String(req.body.status || "").toLowerCase();
       const initialStatus =
         isOperator && ["approved", "live", "syndicated", "published"].includes(requestedStatus)
@@ -1166,16 +1167,7 @@ function createApiRoutes(
     }
   );
 
-  router.patch("/content/:id/status", async (req: Request, res: Response) => {
-    const rawCaller = String(req.headers["x-user-name"] || req.query.handle || "")
-      .trim()
-      .replace(/^@+/, "")
-      .replace(/[._-]/g, "")
-      .toUpperCase();
-    if (rawCaller !== "TICKER" && rawCaller !== "TICKERTWIZTED") {
-      res.status(403).json({ error: "Forbidden: Only Sovereign Master Admin (@TICKER) can update approval status" });
-      return;
-    }
+  router.patch("/content/:id/status", requireMasterAdminAuth, async (req: Request, res: Response) => {
 
     const targetId = req.params.id;
     const rawStatus = String(req.body?.status || "approved").trim().toLowerCase();
@@ -1203,17 +1195,9 @@ function createApiRoutes(
     }
   });
 
-  router.delete("/content/:id", async (req: Request, res: Response) => {
-    const rawCaller = String(req.headers["x-user-name"] || req.query.handle || "")
-      .trim()
-      .replace(/^@+/, "")
-      .replace(/[._-]/g, "")
-      .toUpperCase();
-    if (!rawCaller) {
-      res.status(401).json({ error: "Authentication required to delete content" });
-      return;
-    }
-    const isMasterAdmin = rawCaller === "TICKER" || rawCaller === "TICKERTWIZTED";
+  router.delete("/content/:id", requireRingCommAuth, async (req: Request, res: Response) => {
+    const rawCaller = req.ringCommAuth!.canon;
+    const isMasterAdmin = Boolean(req.ringCommAuth?.isMasterAdmin);
     try {
       const fsDb = getFirestore();
       const docRef = fsDb.collection("ecosystem_content").doc(req.params.id);
@@ -1248,7 +1232,7 @@ function createApiRoutes(
     aiModerationMiddleware,
     async (req: Request, res: Response) => {
       const tenantId = req.tenant?.id;
-      const userId = req.identity?.userName;
+      const userId = req.ringCommAuth?.sub || req.identity?.userName;
       
       if (!tenantId || !userId) {
         res.status(400).json({ error: "Tenant and identity required" });
@@ -1372,14 +1356,7 @@ function getMockContentForTenant(_tenantId: string | undefined): unknown[] {
 async function startServer() {
   const app = express();
 
-app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', req.headers.origin || '*');
-  res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.header('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'Content-Type, Authorization, x-user-name, x-tenant-id, x-admin-scope');
-  res.header('Access-Control-Allow-Credentials', 'true');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
-  next();
-});
+  app.use(innovaStrictCorsMiddleware);
 
   const PORT = Number(process.env.PORT) || 3005;
   
@@ -1461,19 +1438,15 @@ app.use((req, res, next) => {
   app.use("/api/auth", authLimiter);
   app.use("/api/wallet", walletLimiter);
   // CORS configuration for multi-tenant frontend
-  app.use(cors({
-    origin: true,
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-tenant-id", "x-user-name", "x-hardware-signature", "x-wallet-address", "x-admin-scope"],
-  }));
+  app.use(innovaStrictCorsMiddleware);
 
 app.use("/api", apiLimiter);
   
   
   
   // Parse JSON bodies
-  app.use(express.json({ limit: "25mb" }));
+  app.use(express.json({ limit: "25mb", verify: (req: any, _res, buf) => { req.rawBody = buf; } }));
+  app.use(attachRingCommAuth);
 mountInnovaSecurityAndTenantIsolation(app);
   
   // Request logging middleware

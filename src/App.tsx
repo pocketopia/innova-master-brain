@@ -30,8 +30,7 @@ import {
   Share2, 
   Cloud, 
   Gamepad2, 
-  Tv, 
-  Brain as BrainIcon, 
+    Brain as BrainIcon, 
   ChevronRight,
   Monitor,
   Lock,
@@ -58,7 +57,7 @@ const TENANT_ICONS: Record<string, React.ElementType> = {
   MVN: Music,
   StreamShare: Share2,
   ArcHaven: BrainIcon,
-  HekticTV: Tv,
+  HekticTV: Share2,
   Kreation: Gamepad2,
 };
 

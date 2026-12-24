@@ -1,3 +1,4 @@
+import { requireRingCommAuth } from "../security/ringCommAuth";
 import AdmZip from "adm-zip";
 import crypto from "crypto";
 import express, { Request, Response } from "express";
@@ -28,7 +29,7 @@ async function resolveActiveStorageBucket(): Promise<any | null> {
  * POST /api/media/init
  * Initializes a real binary upload session (supports multi-chunk MP4/MOV/JPG/WebGL files)
  */
-router.post("/media/init", async (req: Request, res: Response) => {
+router.post("/media/init", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
     const fileName = String(req.body?.fileName || "master.mp4").replace(/[^a-zA-Z0-9._-]/g, "_");
     const contentType = String(req.body?.contentType || "video/mp4");
@@ -98,7 +99,7 @@ router.post("/media/init", async (req: Request, res: Response) => {
  * POST /api/media/chunk
  * Receives a real binary base64 chunk (<= 700 KB raw) and stores in Firestore
  */
-router.post("/media/chunk", async (req: Request, res: Response) => {
+router.post("/media/chunk", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
     const assetId = String(req.body?.assetId || "").trim();
     const chunkIndex = Number(req.body?.chunkIndex ?? -1);
@@ -223,9 +224,9 @@ router.get("/media/stream/:assetWithExt", async (req: Request, res: Response) =>
  * GET /api/messages
  * Fetches real Firestore messages across 'dashboard' or 'platform_live' (Golden StreamShare Live)
  */
-router.get("/messages", async (req: Request, res: Response) => {
+router.get("/messages", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
-    const rawHandle = String(req.query.handle || req.headers["x-user-name"] || "").trim().toUpperCase();
+    const rawHandle = String(req.ringCommAuth?.sub || "").trim().toUpperCase();
     const handle = rawHandle ? (rawHandle.startsWith("@") ? rawHandle : `@${rawHandle}`) : "";
     const reqTenant = String(req.query.tenant || req.headers["x-tenant-id"] || "").trim().toLowerCase();
     const isHekticPublicChat = reqTenant === "hektictv" || reqTenant === "hektic";
@@ -271,13 +272,13 @@ router.get("/messages", async (req: Request, res: Response) => {
  * POST /api/messages
  * Persists a real message in Firestore across 'dashboard' or 'platform_live'
  */
-router.post("/messages", async (req: Request, res: Response) => {
+router.post("/messages", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
     const norm = (h: string) => {
       const c = String(h || "").trim().toUpperCase().replace(/^@+/, "");
       return c ? `@${c}` : "@CLIENT";
     };
-    const from = norm(req.body?.from || String(req.headers["x-user-name"] || "@CLIENT"));
+    const from = norm(req.ringCommAuth?.sub || "@CLIENT");
     const to = norm(req.body?.to || "@TICKER");
     const content = String(req.body?.content || req.body?.text || "").trim();
     const rawCh = String(req.body?.channel || "dashboard");
@@ -318,7 +319,7 @@ router.post("/messages", async (req: Request, res: Response) => {
 });
 
 
-router.post("/media/finalize", async (req: Request, res: Response) => {
+router.post("/media/finalize", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
     const objectPath = String(req.body?.objectPath || "").trim();
     if (!objectPath) {
@@ -345,7 +346,7 @@ router.post("/media/finalize", async (req: Request, res: Response) => {
 });
 
 
-router.patch("/messages/:id/read", async (req: Request, res: Response) => {
+router.patch("/messages/:id/read", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
     const db = getFirestore();
     const msgId = String(req.params.id || "").trim();
@@ -390,7 +391,7 @@ const GAME_MIME_MAP: Record<string, string> = {
  * Unpacks an uploaded HTML5 / WebGL2 / Godot / Unity Web .zip archive inside Cloud Storage
  * into games/<gameId>/... with proper application/wasm & text/html headers and returns playableBuildUrl!
  */
-router.post("/media/extract-kreation-zip", async (req: Request, res: Response) => {
+router.post("/media/extract-kreation-zip", requireRingCommAuth, async (req: Request, res: Response) => {
   try {
     const zipUrl = String(req.body?.zipUrl || "").trim();
     const gameId = String(req.body?.gameId || "KR-" + Date.now().toString().slice(-6)).replace(/[^a-zA-Z0-9_-]/g, "");
@@ -428,11 +429,46 @@ router.post("/media/extract-kreation-zip", async (req: Request, res: Response) =
       zipBuffer = Buffer.from(await resp.arrayBuffer());
     }
 
+    if (zipBuffer.length > 150 * 1024 * 1024) {
+      res.status(413).json({ error: "ZIP archive exceeds 150 MB safety limit" });
+      return;
+    }
     const zip = new AdmZip(zipBuffer);
     const entries = zip.getEntries().filter((e) => !e.isDirectory && !e.entryName.includes("__MACOSX") && !e.entryName.startsWith("."));
     if (entries.length === 0) {
       res.status(400).json({ error: "ZIP archive is empty" });
       return;
+    }
+    if (entries.length > 1500) {
+      res.status(400).json({ error: "ZIP archive exceeds maximum 1,500 file count limit" });
+      return;
+    }
+    const SAFE_WEBGL_EXTS = new Set([
+      ".html", ".htm", ".js", ".mjs", ".css", ".wasm", ".data", ".br", ".gz", ".unityweb", ".pck",
+      ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".bmp",
+      ".mp3", ".ogg", ".wav", ".m4a", ".mp4", ".webm", ".glb", ".gltf", ".bin",
+      ".woff", ".woff2", ".ttf", ".otf", ".txt", ".xml", ".atlas", ".fnt", ".ktx2", ".dds"
+    ]);
+    let totalUncompressed = 0;
+    for (const ent of entries) {
+      const uSize = ent.header?.size || 0;
+      const cSize = Math.max(1, ent.header?.compressedSize || 1);
+      totalUncompressed += uSize;
+      if (totalUncompressed > 350 * 1024 * 1024 || (uSize > 10 * 1024 * 1024 && uSize / cSize > 120)) {
+        res.status(400).json({ error: "ZIP archive failed decompression bomb safety check" });
+        return;
+      }
+      const lowerName = ent.entryName.toLowerCase();
+      if (lowerName.includes("..") || lowerName.includes("\\") || lowerName.startsWith("/") || lowerName.includes("\0")) {
+        res.status(400).json({ error: "Unsafe path traversal detected inside ZIP archive" });
+        return;
+      }
+      const dotIdx = lowerName.lastIndexOf(".");
+      const extCheck = dotIdx >= 0 ? lowerName.slice(dotIdx) : "";
+      if (extCheck && !SAFE_WEBGL_EXTS.has(extCheck)) {
+        res.status(400).json({ error: `Disallowed file type inside WebGL2 build: ${extCheck}` });
+        return;
+      }
     }
 
     // Strip single top-level wrapper folder if present so index.html sits cleanly at root

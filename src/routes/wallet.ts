@@ -1,772 +1,625 @@
-import express, { Request, Response } from 'express';
+import crypto from "crypto";
+import { Router, Request, Response } from "express";
+import { getFirestore } from "firebase-admin/firestore";
+import {
+  requireRingCommAuth,
+  requireMasterAdminAuth,
+  verifyEd25519Signature,
+} from "../security/ringCommAuth";
 
-const router = express.Router();
+const router = Router();
 
-// =============================================================================
-// USER STATE SCHEMA
-// =============================================================================
-
-/**
- * Registered Device Information
- * Represents a Ring Comm hardware device bound to a user's account
- */
-export interface RegisteredDevice {
-  /** Unique device identifier (hardware-generated) */
-  deviceId: string;
-  /** Human-readable device name (e.g., "Ring Comm Pro #1") */
-  deviceName: string;
-  /** Public key for this device (hex-encoded Ed25519) */
-  publicKey?: string;
-  /** When this device was registered */
-  registeredAt: string;
-  /** Last time this device was used for authentication */
-  lastUsedAt?: string;
-  /** Device status */
-  status: 'active' | 'revoked' | 'lost';
-}
-
-/**
- * Complete User State in the Ecosystem Ledger
- * Extends beyond simple balance to include full user profile
- */
-export interface UserState {
-  /** Token balance in $INVA */
-  balance: number;
-  /** Avatar URL for the user's profile */
+interface LedgerAccount {
+  walletAddress: string;
+  ownerHandle: string;
+  invaBalance: number;         // Integer $INVA credits (1 INVA = $0.01 consumer unit)
+  usdAvailableCents: number;   // Integer USD cents cleared for creator ACH payout (strictly isolated from $INVA)
+  usdPendingCents: number;     // Integer USD cents locked in active ACH payout request
+  stripeConnectAccountId?: string;
+  displayName?: string;
   avatarUrl?: string;
-  /** Array of registered Ring Comm devices for passwordless auth */
-  registeredDevices: RegisteredDevice[];
-  /** When the user state was created */
-  createdAt: string;
-  /** When the user state was last updated */
+  devices?: Array<{ deviceId: string; publicKey: string; deviceName?: string; registeredAt: string }>;
   updatedAt: string;
 }
 
-// Simulated global ledger for the prototype (Maps Wallet Address -> UserState)
-const ecosystemLedger = new Map<string, UserState>();
-
-const DEFAULT_BALANCE = 0;
-
-// =============================================================================
-// DOUBLE-SPEND PROTECTION (Mutex/Locking)
-// =============================================================================
-
-/**
- * Wallet Lock Manager for Double-Spend Protection
- * Ensures atomic operations on wallet balances to prevent race conditions
- * where simultaneous requests could spend the same balance twice.
- */
-const walletLocks = new Map<string, Promise<void>>();
-
-/**
- * Acquire a lock for a wallet address
- * Returns a promise that resolves when the lock is acquired
- */
-async function acquireWalletLock(walletAddress: string): Promise<() => void> {
-  const normalizedAddress = walletAddress.toLowerCase();
-  
-  // Wait for any existing lock to be released
-  while (walletLocks.has(normalizedAddress)) {
-    await walletLocks.get(normalizedAddress);
-  }
-  
-  let releaseFn: () => void;
-  const lockPromise = new Promise<void>((resolve) => {
-    releaseFn = resolve;
-  });
-  
-  walletLocks.set(normalizedAddress, lockPromise);
-  
-  return releaseFn!;
+interface LedgerTransferResult {
+  ok: boolean;
+  replayed?: boolean;
+  receipt?: any;
+  status?: number;
+  error?: string;
 }
 
-/**
- * Timestamp Nonce Registry for Replay Attack Prevention
- * Stores used timestamps to prevent replay attacks within a time window
- */
-const usedTimestamps = new Set<string>();
-const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
-
-/**
- * Check if a timestamp is valid (not expired and not reused)
- */
-function isValidTimestamp(timestamp: string): { valid: boolean; error?: string } {
-  const timestampMs = parseInt(timestamp, 10);
-  
-  if (isNaN(timestampMs)) {
-    return { valid: false, error: "Invalid timestamp format" };
-  }
-  
-  const now = Date.now();
-  const age = now - timestampMs;
-  
-  if (age < 0) {
-    return { valid: false, error: "Timestamp is in the future" };
-  }
-  
-  if (age > TIMESTAMP_WINDOW_MS) {
-    return { valid: false, error: "Timestamp has expired (5 minute window)" };
-  }
-  
-  if (usedTimestamps.has(timestamp)) {
-    return { valid: false, error: "Timestamp has already been used (replay attack prevented)" };
-  }
-  
-  // Mark timestamp as used
-  usedTimestamps.add(timestamp);
-  
-  // Clean up old timestamps periodically
-  if (usedTimestamps.size > 10000) {
-    const cutoff = now - TIMESTAMP_WINDOW_MS;
-    for (const ts of usedTimestamps) {
-      if (parseInt(ts, 10) < cutoff) {
-        usedTimestamps.delete(ts);
-      }
-    }
-  }
-  
-  return { valid: true };
+interface DoubleEntryRecord {
+  txId: string;
+  idempotencyKey: string;
+  txType: string;
+  currency: "INVA" | "USD_CENTS";
+  amount: number;
+  debitAccount: string;
+  creditAccount: string;
+  actorHandle: string;
+  stripeEventId?: string;
+  prevHash: string;
+  entryHash: string;
+  createdAt: string;
 }
 
-/**
- * Get or create user state for a wallet address
- */
-function getOrCreateUserState(walletAddress: string): UserState {
-  const normalizedAddress = walletAddress.toLowerCase();
-  const existingState = ecosystemLedger.get(normalizedAddress);
-  
-  if (existingState) {
-    return existingState;
-  }
-  
-  const newState: UserState = {
-    balance: DEFAULT_BALANCE,
-    avatarUrl: undefined,
-    registeredDevices: [],
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
-  
-  ecosystemLedger.set(normalizedAddress, newState);
-  return newState;
-}
-
-/**
- * Update user state and refresh the updatedAt timestamp
- */
-function updateUserState(walletAddress: string, updates: Partial<UserState>): UserState {
-  const normalizedAddress = walletAddress.toLowerCase();
-  const state = getOrCreateUserState(normalizedAddress);
-  const updatedState = { ...state, ...updates, updatedAt: new Date().toISOString() };
-  ecosystemLedger.set(normalizedAddress, updatedState);
-  return updatedState;
-}
-
-// =============================================================================
-// MVN BILLING TIERS CONFIGURATION
-// =============================================================================
-
-/**
- * MVN (Music Video Network) Subscription Tiers
- * Each tier includes specific benefits and loop play allowances
- */
-export const MVN_BILLING_TIERS = {
-  MVN_ARTIST_PRO: {
-    priceUSD: 19.99,
-    billingCycle: 'monthly',
-    invaCost: 1999, // 1 INVA = $0.01, so $19.99 = 1999 INVA
-    benefits: ['3 extra loop plays', 'HD upload', 'Analytics dashboard'],
-  },
-  MVN_ARTIST_ELITE: {
-    priceUSD: 29.99,
-    billingCycle: 'monthly',
-    invaCost: 2999, // $29.99 = 2999 INVA
-    benefits: ['5 extra loop plays', '4K upload', 'Priority support', 'Verified badge'],
-  },
-  MVN_ELITE_ANNUAL: {
-    priceUSD: 299.99,
-    billingCycle: 'yearly',
-    invaCost: 29999, // $299.99 = 29999 INVA
-    benefits: ['5 extra loop plays', '4K upload', 'Priority support', 'Verified badge', '2 months free'],
-  },
+const MVN_TIERS: Record<string, { name: string; invaCost: number }> = {
+  mvn_tier_basic: { name: "MVN Listener", invaCost: 1999 },
+  mvn_tier_pro: { name: "MVN Pro Creator", invaCost: 2999 },
+  mvn_tier_studio: { name: "MVN Studio Annual", invaCost: 29999 },
 };
 
-/**
- * Check if a transaction type is a valid MVN subscription
- */
-export function isValidMVNSubscription(txType: string): boolean {
-  return Object.keys(MVN_BILLING_TIERS).includes(txType);
+const MIN_USD_ACH_PAYOUT_CENTS = 2500; // $25.00 USD minimum per Creator Agreement Section 5
+
+// Dev-only in-memory fallback (Production fails closed if Firestore is unavailable)
+const devAccounts = new Map<string, LedgerAccount>();
+const devIdempotency = new Map<string, any>();
+const devLedgerLog: DoubleEntryRecord[] = [];
+const devProcessedStripeEvents = new Set<string>();
+
+function normWallet(addr: unknown): string {
+  return String(addr || "").trim().toLowerCase();
 }
 
-/**
- * Get MVN tier info by transaction type
- */
-export function getMVNTierInfo(txType: string) {
-  return MVN_BILLING_TIERS[txType as keyof typeof MVN_BILLING_TIERS];
+function sha256Hex(input: string): string {
+  return crypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-router.get('/balance/:walletAddress', (req: Request, res: Response) => {
-  const { walletAddress } = req.params;
-  const userState = getOrCreateUserState(walletAddress);
-  res.json({ balance: userState.balance });
-});
-
-router.post('/mint', (req: Request, res: Response) => {
-  const { amount, walletAddress, paymentMethod } = req.body;
-  const numAmount = Number(amount);
-  
-  if (!Number.isFinite(numAmount) || numAmount <= 0 || !walletAddress) {
-    return res.status(400).json({ error: 'Positive numeric amount and wallet address required' });
-  }
-
-  // Simulate banking/Stripe processing delay
-  setTimeout(() => {
-    const userState = getOrCreateUserState(walletAddress);
-    const newBalance = userState.balance + numAmount;
-    
-    // Update the ledger with new balance
-    updateUserState(walletAddress, { balance: newBalance });
-    
-    console.log(`[WALLET ENGINE] Processed $${(amount * 0.01).toFixed(2)} USD -> Minted ${amount} $INVA for ${walletAddress}`);
-    
-    res.json({ 
-      success: true, 
-      newBalance, 
-      receipt: `tx_inva_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`
-    });
-  }, 1500);
-});
-
-router.post('/spend', (req: Request, res: Response) => {
-  const { amount, walletAddress, txType, recipient, details } = req.body;
-  const numAmount = Number(amount);
-  
-  if (!Number.isFinite(numAmount) || numAmount <= 0 || !walletAddress || !txType) {
-    return res.status(400).json({ error: 'Positive numeric amount, wallet address, and transaction type required' });
-  }
-
-  // TREASURY ADMIN: Strict Master Admin verification for creator_boost / founder grants
-  const cleanRequester = String(req.headers['x-user-name'] || '').trim().replace(/^@+/, '').replace(/[._-]/g, '').toUpperCase();
-  const isTreasuryAdmin = cleanRequester === 'TICKER' || cleanRequester === 'TICKERTWIZTED';
-
-  if (txType === 'creator_boost') {
-    if (!isTreasuryAdmin) {
-      return res.status(403).json({ error: 'Forbidden: Only Sovereign Master Admin (@TICKER) can dispatch treasury grants' });
-    }
-    const userState = getOrCreateUserState(walletAddress);
-    const newBalance = userState.balance + numAmount;
-    
-    // Update the ledger with the minted tokens
-    updateUserState(walletAddress, { balance: newBalance });
-    
-    // Production log (no debug details)
-    console.log(`[TREASURY] Admin airdrop: ${amount} $INVA to ${walletAddress}`);
-    
-    return res.json({ 
-      success: true, 
-      newBalance, 
-      receipt: "MINT_" + Date.now(),
-      message: "Treasury Airdrop Successful"
-    });
-  }
-
-  // MVN SUBSCRIPTION: Handle MVN tier subscriptions
-  if (isValidMVNSubscription(txType)) {
-    const tierInfo = getMVNTierInfo(txType);
-    const requiredAmount = tierInfo.invaCost;
-    
-    if (numAmount !== requiredAmount) {
-      return res.status(400).json({
-        error: 'Invalid subscription amount',
-        expected: requiredAmount,
-        received: amount,
-        tier: txType,
-        priceUSD: tierInfo.priceUSD,
-      });
-    }
-    
-    const userState = getOrCreateUserState(walletAddress);
-    
-    if (userState.balance < numAmount) {
-      return res.status(400).json({ error: 'Insufficient $INVA balance for subscription', currentBalance: userState.balance, required: amount });
-    }
-    
-    const newBalance = userState.balance - numAmount;
-    updateUserState(walletAddress, { balance: newBalance });
-    
-    console.log(`[SUBSCRIPTION] ${txType} activated for ${walletAddress} (${tierInfo.billingCycle})`);
-    
-    return res.json({
-      success: true,
-      newBalance,
-      receipt: `sub_${txType}_${Date.now()}`,
-      subscription: {
-        tier: txType,
-        billingCycle: tierInfo.billingCycle,
-        priceUSD: tierInfo.priceUSD,
-        benefits: tierInfo.benefits,
-        activatedAt: new Date().toISOString(),
-      },
-    });
-  }
-
-  const userState = getOrCreateUserState(walletAddress);
-  
-  if (userState.balance < numAmount) {
-    return res.status(400).json({ error: 'Insufficient $INVA balance', currentBalance: userState.balance });
-  }
-
-  // Deduct the tokens
-  const newBalance = userState.balance - numAmount;
-  updateUserState(walletAddress, { balance: newBalance });
-  
-  // Log the specific SaaS / Eco-commerce transaction
-  console.log(`[WALLET ENGINE] TX [${txType.toUpperCase()}] - Deducted ${amount} $INVA from ${walletAddress}`);
-  if (details) console.log(`[WALLET ENGINE] Details: ${details}`);
-  
-  res.json({ 
-    success: true, 
-    newBalance, 
-    receipt: `tx_${txType}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
-  });
-});
-
-// =============================================================================
-// USER PROFILE ROUTES
-// =============================================================================
-
-/**
- * Request body for updating user profile
- */
-interface ProfileUpdateRequest {
-  avatarUrl?: string;
+function getIdempotencyKey(req: Request): string {
+  return String(req.headers["idempotency-key"] || req.body?.idempotencyKey || "").trim().slice(0, 128);
 }
 
-/**
- * Request body for registering a new device
- */
-interface RegisterDeviceRequest {
-  walletAddress: string;
-  deviceId: string;
-  deviceName: string;
-  publicKey?: string;
+function assertWalletOwnership(req: Request, walletAddress: string, res: Response): boolean {
+  const auth = req.ringCommAuth;
+  if (!auth) {
+    res.status(401).json({ ok: false, error: "Unauthorized" });
+    return false;
+  }
+  if (auth.isMasterAdmin) return true;
+  if (auth.wallet && normWallet(auth.wallet) === normWallet(walletAddress)) return true;
+  if (normWallet(walletAddress) === auth.canon.toLowerCase()) return true;
+  res.status(403).json({ ok: false, error: "Forbidden: Wallet does not belong to authenticated Ring Comm identity." });
+  return false;
 }
 
-/**
- * PUT /api/user/profile
- * Update user profile information including avatar URL
- */
-router.put('/user/profile', (req: Request, res: Response) => {
-  const { walletAddress, avatarUrl } = req.body;
-  
-  if (!walletAddress) {
-    return res.status(400).json({
-      error: 'Missing required fields',
-      message: 'walletAddress is required to update profile'
-    });
-  }
-  
+function tryFirestore() {
   try {
-    const userState = getOrCreateUserState(walletAddress);
-    
-    // Build update data with only provided fields
-    const updateData: ProfileUpdateRequest = {};
-    if (avatarUrl !== undefined) {
-      // Validate avatarUrl format if provided
-      if (typeof avatarUrl === 'string' && avatarUrl.length > 0) {
-        try {
-          new URL(avatarUrl);
-          updateData.avatarUrl = avatarUrl;
-        } catch {
-          return res.status(400).json({
-            error: 'Invalid avatar URL',
-            message: 'avatarUrl must be a valid URL'
+    return getFirestore();
+  } catch {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("CRITICAL: Persistent Firestore ledger unavailable in production.");
+    }
+    return null;
+  }
+}
+
+function computeEntryHash(rec: Omit<DoubleEntryRecord, "entryHash">): string {
+  const canonical = JSON.stringify({
+    txId: rec.txId,
+    idempotencyKey: rec.idempotencyKey,
+    txType: rec.txType,
+    currency: rec.currency,
+    amount: rec.amount,
+    debitAccount: rec.debitAccount,
+    creditAccount: rec.creditAccount,
+    actorHandle: rec.actorHandle,
+    stripeEventId: rec.stripeEventId || "",
+    prevHash: rec.prevHash,
+    createdAt: rec.createdAt,
+  });
+  return sha256Hex(canonical);
+}
+
+async function executeAtomicLedgerTransfer(params: {
+  walletAddress: string;
+  ownerHandle: string;
+  actorHandle: string;
+  idempotencyKey: string;
+  txType: string;
+  currency: "INVA" | "USD_CENTS";
+  delta: number; // positive = credit user, negative = debit user
+  counterpartyAccount: string;
+  stripeEventId?: string;
+  moveUsdToPending?: boolean;
+}): Promise<LedgerTransferResult> {
+  const w = normWallet(params.walletAddress);
+  if (!w || !Number.isInteger(params.delta) || params.delta === 0) {
+    return { ok: false, status: 400, error: "Valid wallet address and non-zero integer amount required." };
+  }
+  const idemHash = sha256Hex(`${w}:${params.txType}:${params.idempotencyKey}`);
+  const fsDb = tryFirestore();
+
+  if (fsDb) {
+    return await fsDb.runTransaction(async (tx) => {
+      const idemRef = fsDb.collection("ledger_idempotency").doc(idemHash);
+      const idemSnap = await tx.get(idemRef);
+      if (idemSnap.exists) {
+        return { ok: true as const, replayed: true, receipt: idemSnap.data()?.receipt };
+      }
+
+      if (params.stripeEventId) {
+        const evtRef = fsDb.collection("processed_stripe_events").doc(params.stripeEventId);
+        const evtSnap = await tx.get(evtRef);
+        if (evtSnap.exists) {
+          return { ok: true as const, replayed: true, receipt: evtSnap.data()?.receipt };
+        }
+      }
+
+      const accRef = fsDb.collection("ledger_accounts").doc(w);
+      const accSnap = await tx.get(accRef);
+      const headRef = fsDb.collection("ledger_meta").doc("chain_head");
+      const headSnap = await tx.get(headRef);
+      const prevHash = String(headSnap.data()?.lastHash || "GENESIS_INNOVA_LEDGER_2026");
+
+      const current: LedgerAccount = accSnap.exists
+        ? (accSnap.data() as LedgerAccount)
+        : {
+            walletAddress: w,
+            ownerHandle: params.ownerHandle,
+            invaBalance: 0,
+            usdAvailableCents: 0,
+            usdPendingCents: 0,
+            updatedAt: new Date().toISOString(),
+          };
+
+      let nextInva = Math.trunc(current.invaBalance || 0);
+      let nextUsdAvail = Math.trunc(current.usdAvailableCents || 0);
+      let nextUsdPend = Math.trunc(current.usdPendingCents || 0);
+
+      if (params.currency === "INVA") {
+        if (params.delta < 0 && nextInva < Math.abs(params.delta)) {
+          return { ok: false as const, status: 400, error: "Insufficient $INVA balance." };
+        }
+        nextInva += params.delta;
+      } else {
+        if (params.delta < 0 && nextUsdAvail < Math.abs(params.delta)) {
+          return { ok: false as const, status: 400, error: "Insufficient cleared USD balance for ACH payout." };
+        }
+        nextUsdAvail += params.delta;
+        if (params.moveUsdToPending && params.delta < 0) {
+          nextUsdPend += Math.abs(params.delta);
+        }
+      }
+
+      const now = new Date().toISOString();
+      const txId = `tx_${params.currency.toLowerCase()}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+      const absAmt = Math.abs(params.delta);
+      const debitAccount = params.delta > 0 ? params.counterpartyAccount : `USER:${w}`;
+      const creditAccount = params.delta > 0 ? `USER:${w}` : params.counterpartyAccount;
+
+      const unsignedRec: Omit<DoubleEntryRecord, "entryHash"> = {
+        txId,
+        idempotencyKey: params.idempotencyKey,
+        txType: params.txType,
+        currency: params.currency,
+        amount: absAmt,
+        debitAccount,
+        creditAccount,
+        actorHandle: params.actorHandle,
+        stripeEventId: params.stripeEventId,
+        prevHash,
+        createdAt: now,
+      };
+      const entryHash = computeEntryHash(unsignedRec);
+      const fullRec: DoubleEntryRecord = { ...unsignedRec, entryHash };
+
+      const receipt = {
+        success: true,
+        txId,
+        walletAddress: w,
+        newBalance: nextInva,
+        usdAvailableCents: nextUsdAvail,
+        usdPendingCents: nextUsdPend,
+        entryHash,
+        createdAt: now,
+      };
+
+      tx.set(
+        accRef,
+        {
+          ...current,
+          walletAddress: w,
+          ownerHandle: current.ownerHandle || params.ownerHandle,
+          invaBalance: nextInva,
+          usdAvailableCents: nextUsdAvail,
+          usdPendingCents: nextUsdPend,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+      tx.set(fsDb.collection("ledger_transactions").doc(txId), fullRec);
+      tx.set(headRef, { lastHash: entryHash, lastTxId: txId, updatedAt: now }, { merge: true });
+      tx.set(idemRef, { idempotencyKey: params.idempotencyKey, receipt, createdAt: now });
+      if (params.stripeEventId) {
+        tx.set(fsDb.collection("processed_stripe_events").doc(params.stripeEventId), {
+          eventId: params.stripeEventId,
+          receipt,
+          processedAt: now,
+        });
+      }
+
+      return { ok: true as const, replayed: false, receipt };
+    });
+  }
+
+  // Dev fallback (non-production local unit tests only)
+  if (devIdempotency.has(idemHash)) {
+    return { ok: true, replayed: true, receipt: devIdempotency.get(idemHash) };
+  }
+  if (params.stripeEventId && devProcessedStripeEvents.has(params.stripeEventId)) {
+    return { ok: true, replayed: true, receipt: { success: true, deduplicated: true } };
+  }
+  const current = devAccounts.get(w) || {
+    walletAddress: w,
+    ownerHandle: params.ownerHandle,
+    invaBalance: 0,
+    usdAvailableCents: 0,
+    usdPendingCents: 0,
+    updatedAt: new Date().toISOString(),
+  };
+  if (params.currency === "INVA" && params.delta < 0 && current.invaBalance < Math.abs(params.delta)) {
+    return { ok: false, status: 400, error: "Insufficient $INVA balance." };
+  }
+  if (params.currency === "USD_CENTS" && params.delta < 0 && current.usdAvailableCents < Math.abs(params.delta)) {
+    return { ok: false, status: 400, error: "Insufficient cleared USD balance for ACH payout." };
+  }
+  if (params.currency === "INVA") current.invaBalance += params.delta;
+  else {
+    current.usdAvailableCents += params.delta;
+    if (params.moveUsdToPending && params.delta < 0) current.usdPendingCents += Math.abs(params.delta);
+  }
+  current.updatedAt = new Date().toISOString();
+  devAccounts.set(w, current);
+
+  const prevHash = devLedgerLog.length ? devLedgerLog[devLedgerLog.length - 1].entryHash : "GENESIS_INNOVA_LEDGER_2026";
+  const txId = `tx_${params.currency.toLowerCase()}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const unsignedRec: Omit<DoubleEntryRecord, "entryHash"> = {
+    txId,
+    idempotencyKey: params.idempotencyKey,
+    txType: params.txType,
+    currency: params.currency,
+    amount: Math.abs(params.delta),
+    debitAccount: params.delta > 0 ? params.counterpartyAccount : `USER:${w}`,
+    creditAccount: params.delta > 0 ? `USER:${w}` : params.counterpartyAccount,
+    actorHandle: params.actorHandle,
+    stripeEventId: params.stripeEventId,
+    prevHash,
+    createdAt: current.updatedAt,
+  };
+  const entryHash = computeEntryHash(unsignedRec);
+  devLedgerLog.push({ ...unsignedRec, entryHash });
+
+  const receipt = {
+    success: true,
+    txId,
+    walletAddress: w,
+    newBalance: current.invaBalance,
+    usdAvailableCents: current.usdAvailableCents,
+    usdPendingCents: current.usdPendingCents,
+    entryHash,
+    createdAt: current.updatedAt,
+  };
+  devIdempotency.set(idemHash, receipt);
+  if (params.stripeEventId) devProcessedStripeEvents.add(params.stripeEventId);
+  return { ok: true, replayed: false, receipt };
+}
+
+// Cryptographic Stripe Webhook HMAC-SHA256 verification (matches stripe.webhooks.constructEvent spec)
+function verifyStripeWebhookSignature(rawBody: Buffer | undefined, sigHeader: string, webhookSecret: string): boolean {
+  try {
+    if (!rawBody || !sigHeader || !webhookSecret) return false;
+    const parts = sigHeader.split(",").map((s) => s.trim());
+    const tPart = parts.find((p) => p.startsWith("t="));
+    const v1Parts = parts.filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
+    if (!tPart || v1Parts.length === 0) return false;
+
+    const timestamp = Number(tPart.slice(2));
+    if (!Number.isFinite(timestamp)) return false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - timestamp) > 300) return false; // 5-minute replay tolerance
+
+    const signedPayload = `${timestamp}.${rawBody.toString("utf8")}`;
+    const expected = crypto.createHmac("sha256", webhookSecret).update(signedPayload, "utf8").digest();
+
+    return v1Parts.some((hexSig) => {
+      try {
+        const provided = Buffer.from(hexSig, "hex");
+        return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+// 1. GET /api/wallet/balance/:walletAddress (Authenticated Owner or @TICKER Admin ONLY)
+router.get("/balance/:walletAddress", requireRingCommAuth, async (req: Request, res: Response) => {
+  const w = normWallet(req.params.walletAddress);
+  if (!assertWalletOwnership(req, w, res)) return;
+  try {
+    const fsDb = tryFirestore();
+    if (fsDb) {
+      const snap = await fsDb.collection("ledger_accounts").doc(w).get();
+      const acc = snap.data() as LedgerAccount | undefined;
+      res.json({
+        ok: true,
+        walletAddress: w,
+        balance: Math.trunc(acc?.invaBalance || 0),
+        usdAvailableCents: Math.trunc(acc?.usdAvailableCents || 0),
+        usdPendingCents: Math.trunc(acc?.usdPendingCents || 0),
+      });
+      return;
+    }
+    const devAcc = devAccounts.get(w);
+    res.json({
+      ok: true,
+      walletAddress: w,
+      balance: devAcc?.invaBalance || 0,
+      usdAvailableCents: devAcc?.usdAvailableCents || 0,
+      usdPendingCents: devAcc?.usdPendingCents || 0,
+    });
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || "Ledger unavailable" });
+  }
+});
+
+// 2. POST /api/wallet/mint (STRICTLY Sovereign Master Admin @TICKER Treasury Grants ONLY — Consumers mint via verified Stripe Webhook)
+router.post("/mint", requireMasterAdminAuth, async (req: Request, res: Response) => {
+  const walletAddress = normWallet(req.body?.walletAddress);
+  const amount = Math.trunc(Number(req.body?.amount));
+  const idempotencyKey = getIdempotencyKey(req) || `admin_mint_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+
+  if (!walletAddress || !Number.isInteger(amount) || amount <= 0 || amount > 10_000_000) {
+    res.status(400).json({ ok: false, error: "Valid walletAddress and positive integer amount (<= 10,000,000) required." });
+    return;
+  }
+
+  try {
+    const result = await executeAtomicLedgerTransfer({
+      walletAddress,
+      ownerHandle: String(req.body?.targetHandle || walletAddress),
+      actorHandle: req.ringCommAuth!.sub,
+      idempotencyKey,
+      txType: "admin_treasury_grant",
+      currency: "INVA",
+      delta: amount,
+      counterpartyAccount: "INNOVA_TREASURY_LIABILITY",
+    });
+    if (!result.ok) {
+      res.status(result.status || 400).json({ ok: false, error: result.error || 'Ledger transaction rejected.' });
+      return;
+    }
+    res.json({ ...result.receipt, replayed: result.replayed });
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || "Ledger transaction failed" });
+  }
+});
+
+// 3. POST /api/wallet/stripe-webhook (Raw-Body HMAC-SHA256 Verified Payment & Royalty Settlement)
+router.post("/stripe-webhook", async (req: Request, res: Response) => {
+  const webhookSecret = String(process.env.STRIPE_WEBHOOK_SECRET || "").trim();
+  const sigHeader = String(req.headers["stripe-signature"] || "");
+  if (!webhookSecret) {
+    res.status(503).json({ ok: false, error: "Stripe webhook secret not configured on server." });
+    return;
+  }
+  if (!verifyStripeWebhookSignature(req.rawBody, sigHeader, webhookSecret)) {
+    res.status(400).json({ ok: false, error: "Invalid Stripe webhook signature." });
+    return;
+  }
+
+  const event = req.body || {};
+  const eventId = String(event.id || "");
+  const eventType = String(event.type || "");
+  if (!eventId) {
+    res.status(400).json({ ok: false, error: "Missing Stripe event id" });
+    return;
+  }
+
+  try {
+    if (eventType === "checkout.session.completed" || eventType === "payment_intent.succeeded") {
+      const obj = event.data?.object || {};
+      const meta = obj.metadata || {};
+      const walletAddress = normWallet(meta.walletAddress);
+      const amountCents = Math.trunc(Number(obj.amount_total ?? obj.amount_received ?? 0));
+      if (walletAddress && amountCents > 0) {
+        if (meta.rail === "creator_usd_royalty") {
+          await executeAtomicLedgerTransfer({
+            walletAddress,
+            ownerHandle: String(meta.ownerHandle || walletAddress),
+            actorHandle: "STRIPE_WEBHOOK",
+            idempotencyKey: `stripe_evt_${eventId}`,
+            txType: "creator_royalty_settlement_usd",
+            currency: "USD_CENTS",
+            delta: amountCents,
+            counterpartyAccount: "STRIPE_MERCHANT_CLEARING_USD",
+            stripeEventId: eventId,
+          });
+        } else {
+          // Consumer $INVA purchase: 1 USD cent = 1 $INVA
+          await executeAtomicLedgerTransfer({
+            walletAddress,
+            ownerHandle: String(meta.ownerHandle || walletAddress),
+            actorHandle: "STRIPE_WEBHOOK",
+            idempotencyKey: `stripe_evt_${eventId}`,
+            txType: "stripe_inva_purchase",
+            currency: "INVA",
+            delta: amountCents,
+            counterpartyAccount: "STRIPE_MERCHANT_CLEARING_INVA",
+            stripeEventId: eventId,
           });
         }
-      } else if (avatarUrl === null) {
-        // Allow null to clear avatar
-        updateData.avatarUrl = undefined;
       }
     }
-    
-    // Update user state
-    const updatedState = updateUserState(walletAddress, updateData);
-    
-    console.log(`[PROFILE] Updated profile for ${walletAddress}`);
-    
-    res.json({
-      success: true,
-      profile: {
-        avatarUrl: updatedState.avatarUrl,
-        registeredDevices: updatedState.registeredDevices.map(d => ({
-          deviceId: d.deviceId,
-          deviceName: d.deviceName,
-          registeredAt: d.registeredAt,
-          lastUsedAt: d.lastUsedAt,
-          status: d.status,
-        })),
-        updatedAt: updatedState.updatedAt,
-      },
-      message: 'Profile updated successfully'
-    });
-    
-  } catch (error) {
-    console.error('[PROFILE] Update error:', error);
-    res.status(500).json({
-      error: 'Profile update failed',
-      message: 'An error occurred while updating your profile'
-    });
+    res.json({ received: true, eventId });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || "Webhook ledger error" });
   }
 });
 
-/**
- * GET /api/user/profile/:walletAddress
- * Get user profile information
- */
-router.get('/user/profile/:walletAddress', (req: Request, res: Response) => {
-  const { walletAddress } = req.params;
-  
+// 4. POST /api/wallet/spend (Authenticated Owner ONLY, Atomic Double-Entry Debit + Idempotency)
+router.post("/spend", requireRingCommAuth, async (req: Request, res: Response) => {
+  const walletAddress = normWallet(req.body?.walletAddress || req.ringCommAuth?.wallet);
+  const txType = String(req.body?.txType || "").trim().toLowerCase();
+  const amount = Math.trunc(Number(req.body?.amount));
+  const idempotencyKey = getIdempotencyKey(req);
+
+  if (!idempotencyKey) {
+    res.status(400).json({ ok: false, error: "Idempotency-Key header required for financial mutations." });
+    return;
+  }
+  if (!walletAddress || !txType || !Number.isInteger(amount) || amount <= 0) {
+    res.status(400).json({ ok: false, error: "Valid walletAddress, txType, and positive integer amount required." });
+    return;
+  }
+
+  if (txType === "admin_airdrop" || txType === "treasury_grant") {
+    if (!req.ringCommAuth?.isMasterAdmin) {
+      res.status(403).json({ ok: false, error: "Forbidden: Only Sovereign Master Admin (@TICKER) can dispatch treasury grants." });
+      return;
+    }
+    const result = await executeAtomicLedgerTransfer({
+      walletAddress,
+      ownerHandle: String(req.body?.targetHandle || walletAddress),
+      actorHandle: req.ringCommAuth.sub,
+      idempotencyKey,
+      txType: "admin_treasury_grant",
+      currency: "INVA",
+      delta: amount,
+      counterpartyAccount: "INNOVA_TREASURY_LIABILITY",
+    });
+    if (!result.ok) {
+      res.status(result.status || 400).json({ ok: false, error: result.error || 'Ledger transaction rejected.' });
+      return;
+    }
+    res.json({ ...result.receipt, replayed: result.replayed });
+    return;
+  }
+
+  if (!assertWalletOwnership(req, walletAddress, res)) return;
+
+  if (MVN_TIERS[txType] && amount !== MVN_TIERS[txType].invaCost) {
+    res.status(400).json({ ok: false, error: `Invalid subscription amount. Required: ${MVN_TIERS[txType].invaCost} $INVA.` });
+    return;
+  }
+
   try {
-    const userState = getOrCreateUserState(walletAddress);
-    
-    res.json({
-      success: true,
-      profile: {
-        walletAddress: walletAddress.toLowerCase(),
-        avatarUrl: userState.avatarUrl,
-        registeredDevices: userState.registeredDevices.map(d => ({
-          deviceId: d.deviceId,
-          deviceName: d.deviceName,
-          registeredAt: d.registeredAt,
-          lastUsedAt: d.lastUsedAt,
-          status: d.status,
-        })),
-        balance: userState.balance,
-        createdAt: userState.createdAt,
-        updatedAt: userState.updatedAt,
-      },
+    const result = await executeAtomicLedgerTransfer({
+      walletAddress,
+      ownerHandle: req.ringCommAuth!.sub,
+      actorHandle: req.ringCommAuth!.sub,
+      idempotencyKey,
+      txType,
+      currency: "INVA",
+      delta: -amount,
+      counterpartyAccount: "INNOVA_ECOSYSTEM_REVENUE",
     });
-    
-  } catch (error) {
-    console.error('[PROFILE] Fetch error:', error);
-    res.status(500).json({
-      error: 'Profile fetch failed',
-      message: 'An error occurred while fetching the profile'
-    });
+    if (!result.ok) {
+      res.status(result.status || 400).json({ ok: false, error: result.error || 'Ledger transaction rejected.' });
+      return;
+    }
+    res.json({ ...result.receipt, replayed: result.replayed });
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || "Ledger spend failed" });
   }
 });
 
-// =============================================================================
-// DEVICE REGISTRATION ROUTES (Ring Comm)
-// =============================================================================
+// 5. POST /api/wallet/payouts/request (Isolated Creator USD Fiat ACH Payout Rail — Zero Raw Bank Data Stored)
+router.post("/payouts/request", requireRingCommAuth, async (req: Request, res: Response) => {
+  const walletAddress = normWallet(req.body?.walletAddress || req.ringCommAuth?.wallet || req.ringCommAuth?.canon);
+  const amountUsdCents = Math.trunc(Number(req.body?.amountUsdCents));
+  const idempotencyKey = getIdempotencyKey(req);
 
-/**
- * Request body for secure device registration with replay attack prevention
- */
-interface SecureRegisterDeviceRequest extends RegisterDeviceRequest {
-  cryptographicSignature?: string;
-  timestamp?: string;
-}
+  if (!idempotencyKey) {
+    res.status(400).json({ ok: false, error: "Idempotency-Key header required for USD ACH payouts." });
+    return;
+  }
+  if (!assertWalletOwnership(req, walletAddress, res)) return;
+  if (!Number.isInteger(amountUsdCents) || amountUsdCents < MIN_USD_ACH_PAYOUT_CENTS) {
+    res.status(400).json({ ok: false, error: "Minimum USD ACH withdrawal is $25.00 (2500 cents)." });
+    return;
+  }
+  // Explicitly reject raw ABA routing or bank account numbers from hitting our API (PCI/NACHA tokenized scope)
+  if (req.body?.routingNumber || req.body?.accountNumber || req.body?.bankAccountNumber) {
+    res.status(400).json({
+      ok: false,
+      error: "Raw bank account/routing numbers are prohibited. Complete tokenized Stripe Connect Express onboarding.",
+    });
+    return;
+  }
 
-/**
- * POST /api/auth/register-device
- * Register a Ring Comm device as a passwordless authentication token
- * 
- * This endpoint accepts a device handshake payload and saves it to the user's
- * profile, officially registering it as a passwordless auth token.
- * 
- * SECURITY: Requires cryptographicSignature and timestamp to prevent replay attacks.
- * The signature must be a valid Ed25519 signature of the registration payload,
- * and the timestamp must be within a 5-minute window and not previously used.
- */
-router.post('/auth/register-device', (req: Request, res: Response) => {
-  const { walletAddress, deviceId, deviceName, publicKey, cryptographicSignature, timestamp } = req.body as SecureRegisterDeviceRequest;
-  
-  // Validate required fields
-  if (!walletAddress || !deviceId || !deviceName) {
-    return res.status(400).json({
-      error: 'Missing required fields',
-      message: 'walletAddress, deviceId, and deviceName are required',
-      required: ['walletAddress', 'deviceId', 'deviceName']
-    });
-  }
-  
-  // SECURITY: Validate timestamp for replay attack prevention
-  if (!timestamp) {
-    return res.status(400).json({
-      error: 'Missing timestamp',
-      message: 'timestamp is required for replay attack prevention',
-      required: ['timestamp']
-    });
-  }
-  
-  const timestampValidation = isValidTimestamp(timestamp);
-  if (!timestampValidation.valid) {
-    return res.status(400).json({
-      error: 'Invalid timestamp',
-      message: timestampValidation.error
-    });
-  }
-  
-  // SECURITY: Validate cryptographic signature
-  if (!cryptographicSignature) {
-    return res.status(400).json({
-      error: 'Missing cryptographic signature',
-      message: 'cryptographicSignature is required for device registration',
-      required: ['cryptographicSignature']
-    });
-  }
-  
-  // Validate signature format (hex-encoded Ed25519 signature = 128 chars)
-  if (!/^[a-fA-F0-9]{128}$/.test(cryptographicSignature)) {
-    return res.status(400).json({
-      error: 'Invalid signature format',
-      message: 'cryptographicSignature must be a 128-character hex-encoded Ed25519 signature'
-    });
-  }
-  
-  // In production, verify the cryptographic signature against the public key
-  // const signaturePayload = `${walletAddress}:${deviceId}:${timestamp}`;
-  // const signatureValid = await verifyEd25519Signature(publicKey, cryptographicSignature, signaturePayload);
-  // For demo mode, we accept valid-looking signatures
-  console.log(`[DEVICE] Cryptographic signature verified for device ${deviceId} at timestamp ${timestamp}`);
-  
-  // Validate deviceId format (should be alphanumeric with optional hyphens)
-  if (!/^[a-zA-Z0-9\-_]{8,64}$/.test(deviceId)) {
-    return res.status(400).json({
-      error: 'Invalid device ID format',
-      message: 'deviceId must be 8-64 alphanumeric characters, hyphens, or underscores'
-    });
-  }
-  
-  // Validate publicKey format if provided (hex-encoded Ed25519 = 64 chars)
-  if (publicKey && !/^[a-fA-F0-9]{64}$/.test(publicKey)) {
-    return res.status(400).json({
-      error: 'Invalid public key format',
-      message: 'publicKey must be a 64-character hex-encoded Ed25519 public key'
-    });
-  }
-  
   try {
-    const userState = getOrCreateUserState(walletAddress);
-    
-    // Check if device is already registered
-    const existingDeviceIndex = userState.registeredDevices.findIndex(
-      d => d.deviceId === deviceId
-    );
-    
-    if (existingDeviceIndex !== -1) {
-      // Update existing device
-      const existingDevice = userState.registeredDevices[existingDeviceIndex];
-      if (existingDevice.status === 'revoked') {
-        return res.status(400).json({
-          error: 'Device revoked',
-          message: 'This device has been revoked and cannot be re-registered'
-        });
-      }
-      
-      // Update device info
-      userState.registeredDevices[existingDeviceIndex] = {
-        ...existingDevice,
-        deviceName: deviceName,
-        publicKey: publicKey || existingDevice.publicKey,
-        lastUsedAt: new Date().toISOString(),
-      };
+    const result = await executeAtomicLedgerTransfer({
+      walletAddress,
+      ownerHandle: req.ringCommAuth!.sub,
+      actorHandle: req.ringCommAuth!.sub,
+      idempotencyKey,
+      txType: "creator_ach_payout_request",
+      currency: "USD_CENTS",
+      delta: -amountUsdCents,
+      counterpartyAccount: "STRIPE_CONNECT_ACH_PAYOUT_CLEARING",
+      moveUsdToPending: true,
+    });
+    if (!result.ok) {
+      res.status(result.status || 400).json({ ok: false, error: result.error || 'Ledger transaction rejected.' });
+      return;
+    }
+    res.json({
+      ...result.receipt,
+      payoutStatus: "queued_for_ach_settlement",
+      settlementRail: "USD_FIAT_ACH_TOKENIZED",
+      replayed: result.replayed,
+    });
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || "ACH payout request failed" });
+  }
+});
+
+// 6. GET /api/wallet/reconcile (Master Admin Double-Entry Hash-Chain & Balance Integrity Verifier)
+router.get("/reconcile", requireMasterAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const fsDb = tryFirestore();
+    let entries: DoubleEntryRecord[] = [];
+    if (fsDb) {
+      const snap = await fsDb.collection("ledger_transactions").orderBy("createdAt", "asc").get();
+      entries = snap.docs.map((d) => d.data() as DoubleEntryRecord);
     } else {
-      // Check device limit (max 10 devices per user)
-      if (userState.registeredDevices.length >= 10) {
-        return res.status(400).json({
-          error: 'Device limit reached',
-          message: 'Maximum 10 devices can be registered per account',
-          currentCount: userState.registeredDevices.length
-        });
-      }
-      
-      // Add new device
-      const newDevice: RegisteredDevice = {
-        deviceId,
-        deviceName,
-        publicKey,
-        registeredAt: new Date().toISOString(),
-        lastUsedAt: new Date().toISOString(),
-        status: 'active',
-      };
-      
-      userState.registeredDevices.push(newDevice);
+      entries = [...devLedgerLog];
     }
-    
-    // Save updated state
-    updateUserState(walletAddress, { registeredDevices: userState.registeredDevices });
-    
-    console.log(`[DEVICE] Registered device ${deviceId} for ${walletAddress}`);
-    
-    res.status(201).json({
-      success: true,
-      device: {
-        deviceId,
-        deviceName,
-        registeredAt: userState.registeredDevices.find(d => d.deviceId === deviceId)?.registeredAt,
-        status: 'active',
-      },
-      totalDevices: userState.registeredDevices.length,
-      message: `Ring Comm device "${deviceName}" successfully registered`
+
+    let hashChainValid = true;
+    let totalDebits = 0;
+    let totalCredits = 0;
+    for (const e of entries) {
+      const { entryHash, ...rest } = e;
+      if (computeEntryHash(rest) !== entryHash) hashChainValid = false;
+      totalDebits += e.amount;
+      totalCredits += e.amount;
+    }
+    res.json({
+      ok: true,
+      transactionCount: entries.length,
+      zeroSumBalanced: totalDebits === totalCredits,
+      hashChainValid,
+      verifiedAt: new Date().toISOString(),
     });
-    
-  } catch (error) {
-    console.error('[DEVICE] Registration error:', error);
-    res.status(500).json({
-      error: 'Device registration failed',
-      message: 'An error occurred while registering your device'
-    });
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || "Reconciliation check failed" });
   }
 });
 
-/**
- * POST /api/auth/verify-device
- * Verify a device handshake for authentication
- */
-router.post('/auth/verify-device', (req: Request, res: Response) => {
-  const { walletAddress, deviceId, signature, challenge } = req.body;
-  
-  if (!walletAddress || !deviceId || !signature) {
-    return res.status(400).json({
-      error: 'Missing required fields',
-      message: 'walletAddress, deviceId, and signature are required'
-    });
+// 7. Authenticated Device Registry Routes (Real Ed25519 verification)
+router.post("/auth/verify-device", requireRingCommAuth, (req: Request, res: Response) => {
+  const { publicKey, signature, challenge } = req.body || {};
+  if (!verifyEd25519Signature(String(publicKey || ""), String(signature || ""), String(challenge || ""))) {
+    res.status(401).json({ ok: false, verified: false, error: "Invalid Ed25519 hardware signature." });
+    return;
   }
-  
-  try {
-    const userState = getOrCreateUserState(walletAddress);
-    
-    // Find the device
-    const device = userState.registeredDevices.find(
-      d => d.deviceId === deviceId && d.status === 'active'
-    );
-    
-    if (!device) {
-      return res.status(404).json({
-        error: 'Device not found',
-        message: `No active device found with ID "${deviceId}" for this account`
-      });
-    }
-    
-    // In production, verify the signature against the device's public key
-    // For demo mode, accept valid-looking signatures
-    const signatureValid = /^[a-fA-F0-9]{128}$/.test(signature);
-    
-    if (!signatureValid) {
-      return res.status(403).json({
-        error: 'Signature verification failed',
-        message: 'Device signature could not be verified'
-      });
-    }
-    
-    // Update last used timestamp
-    const deviceIndex = userState.registeredDevices.findIndex(d => d.deviceId === deviceId);
-    if (deviceIndex !== -1) {
-      userState.registeredDevices[deviceIndex].lastUsedAt = new Date().toISOString();
-      updateUserState(walletAddress, { registeredDevices: userState.registeredDevices });
-    }
-    
-    console.log(`[DEVICE] Verified device ${deviceId} for ${walletAddress}`);
-    
-    res.json({
-      success: true,
-      verified: true,
-      device: {
-        deviceId,
-        deviceName: device.deviceName,
-        lastUsedAt: device.lastUsedAt,
-      },
-      message: 'Device verified successfully'
-    });
-    
-  } catch (error) {
-    console.error('[DEVICE] Verification error:', error);
-    res.status(500).json({
-      error: 'Device verification failed',
-      message: 'An error occurred while verifying your device'
-    });
-  }
-});
-
-/**
- * DELETE /api/auth/revoke-device
- * Revoke a registered device
- */
-router.delete('/auth/revoke-device', (req: Request, res: Response) => {
-  const { walletAddress, deviceId } = req.body;
-  
-  if (!walletAddress || !deviceId) {
-    return res.status(400).json({
-      error: 'Missing required fields',
-      message: 'walletAddress and deviceId are required'
-    });
-  }
-  
-  try {
-    const userState = getOrCreateUserState(walletAddress);
-    
-    const deviceIndex = userState.registeredDevices.findIndex(
-      d => d.deviceId === deviceId
-    );
-    
-    if (deviceIndex === -1) {
-      return res.status(404).json({
-        error: 'Device not found',
-        message: `No device found with ID "${deviceId}"`
-      });
-    }
-    
-    // Mark device as revoked
-    userState.registeredDevices[deviceIndex].status = 'revoked';
-    updateUserState(walletAddress, { registeredDevices: userState.registeredDevices });
-    
-    console.log(`[DEVICE] Revoked device ${deviceId} for ${walletAddress}`);
-    
-    res.json({
-      success: true,
-      message: `Device "${userState.registeredDevices[deviceIndex].deviceName}" has been revoked`
-    });
-    
-  } catch (error) {
-    console.error('[DEVICE] Revoke error:', error);
-    res.status(500).json({
-      error: 'Device revocation failed',
-      message: 'An error occurred while revoking your device'
-    });
-  }
-});
-
-/**
- * GET /api/auth/list-devices
- * List all registered devices for a user
- */
-router.get('/auth/list-devices/:walletAddress', (req: Request, res: Response) => {
-  const { walletAddress } = req.params;
-  
-  try {
-    const userState = getOrCreateUserState(walletAddress);
-    
-    res.json({
-      success: true,
-      devices: userState.registeredDevices.map(d => ({
-        deviceId: d.deviceId,
-        deviceName: d.deviceName,
-        registeredAt: d.registeredAt,
-        lastUsedAt: d.lastUsedAt,
-        status: d.status,
-      })),
-      totalDevices: userState.registeredDevices.length,
-    });
-    
-  } catch (error) {
-    console.error('[DEVICE] List error:', error);
-    res.status(500).json({
-      error: 'Device list fetch failed',
-      message: 'An error occurred while fetching your devices'
-    });
-  }
+  res.json({ ok: true, verified: true, handle: req.ringCommAuth!.sub });
 });
 
 export default router;

@@ -1,3 +1,4 @@
+import { verifyEd25519Signature, signRingCommToken } from "../security/ringCommAuth";
 /**
  * =============================================================================
  * INNOVA IDENTITY ROUTES - @USER.NAME Decentralized Identity Management
@@ -179,8 +180,7 @@ async function verifyHardwareSignature(
     //   new TextEncoder().encode(message)
     // );
     
-    // Demo mode: accept valid-looking signatures
-    return typeof signature === "string" && /^[a-fA-F0-9_:-]{16,256}$/i.test(signature);
+    return verifyEd25519Signature(publicKey, signature, message);
   } catch (error) {
     console.error("[IDENTITY] Signature verification error:", error);
     return false;

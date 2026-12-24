@@ -499,5 +499,16 @@ service cloud.firestore {
       allow create, update, delete: if false; // Server-only
     }
     
-  }
+  
+    // Server-only Fintech Double-Entry Ledger, Stripe Dedupe & Ring Comm Identity Registry
+    // (Firebase Admin SDK on Master Brain bypasses client rules; direct client SDK access is strictly denied)
+    match /ledger_accounts/{docId} { allow read, write: if false; }
+    match /ledger_transactions/{docId} { allow read, write: if false; }
+    match /ledger_idempotency/{docId} { allow read, write: if false; }
+    match /ledger_meta/{docId} { allow read, write: if false; }
+    match /processed_stripe_events/{docId} { allow read, write: if false; }
+    match /ringcomm_identities/{docId} { allow read, write: if false; }
+    match /legal_consent_audits/{docId} { allow read, write: if false; }
+
+}
 }
