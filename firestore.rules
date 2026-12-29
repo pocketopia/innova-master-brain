@@ -509,6 +509,8 @@ service cloud.firestore {
     match /processed_stripe_events/{docId} { allow read, write: if false; }
     match /ringcomm_identities/{docId} { allow read, write: if false; }
     match /ringcomm_activations/{docId} { allow read, write: if false; }
+    match /ledger_daily_inva_loads/{docId} { allow read, write: if false; }
+    match /ledger_creator_tax_events/{docId} { allow read, write: if false; }
     match /legal_consent_audits/{docId} { allow read, write: if false; }
 
 }

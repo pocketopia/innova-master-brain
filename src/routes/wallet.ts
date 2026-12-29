@@ -6,6 +6,10 @@ import {
   requireMasterAdminAuth,
   verifyEd25519Signature,
 } from "../security/ringCommAuth";
+import { computeRoyaltySplit, clampCreatorSplitPct, CreatorTaxEntry } from "../features/fintech/royaltySplitMath";
+import { dispatchConnectTransfer } from "../features/fintech/stripeRestClient";
+import { createConnectRouter, FintechWalletDeps } from "../features/fintech/connectRoutes";
+import { createCheckoutAndTaxRouter, recordCreatorTaxReconciliation } from "../features/fintech/checkoutAndTaxRoutes";
 
 const router = Router();
 
@@ -58,6 +62,8 @@ const devAccounts = new Map<string, LedgerAccount>();
 const devIdempotency = new Map<string, any>();
 const devLedgerLog: DoubleEntryRecord[] = [];
 const devProcessedStripeEvents = new Set<string>();
+const devDailyInvaLoads = new Map<string, number>();
+const devCreatorTaxEvents = new Map<string, CreatorTaxEntry[]>();
 
 function normWallet(addr: unknown): string {
   return String(addr || "").trim().toLowerCase();
@@ -424,10 +430,36 @@ router.post("/stripe-webhook", async (req: Request, res: Response) => {
     if (eventType === "checkout.session.completed" || eventType === "payment_intent.succeeded") {
       const obj = event.data?.object || {};
       const meta = obj.metadata || {};
-      const walletAddress = normWallet(meta.walletAddress);
+      const walletAddress = normWallet(meta.walletAddress || meta.creatorWallet || meta.buyerWallet);
       const amountCents = Math.trunc(Number(obj.amount_total ?? obj.amount_received ?? 0));
       if (walletAddress && amountCents > 0) {
-        if (meta.rail === "creator_usd_royalty") {
+        if (meta.rail === "game_purchase_usd") {
+          const creatorW = normWallet(meta.creatorWallet || walletAddress);
+          const split = computeRoyaltySplit(amountCents, clampCreatorSplitPct(meta.creatorSplitPct, 80));
+          const creditRes = await executeAtomicLedgerTransfer({
+            walletAddress: creatorW,
+            ownerHandle: String(meta.creatorHandle || creatorW),
+            actorHandle: "STRIPE_WEBHOOK",
+            idempotencyKey: `stripe_evt_${eventId}`,
+            txType: "game_purchase_creator_royalty_usd",
+            currency: "USD_CENTS",
+            delta: split.creatorNetCents,
+            counterpartyAccount: "STRIPE_MERCHANT_CLEARING_USD",
+            stripeEventId: eventId,
+          });
+          if (creditRes.ok && !creditRes.replayed) {
+            await recordCreatorTaxReconciliation(fintechDeps, creatorW, {
+              txId: creditRes.receipt?.txId || `tax_${eventId}`,
+              createdAt: new Date().toISOString(),
+              txType: "game_purchase_usd",
+              grossCents: split.grossCents,
+              platformFeeCents: split.platformFeeCents,
+              creatorNetCents: split.creatorNetCents,
+              rail: "STRIPE_USD",
+              referenceId: String(meta.gameId || eventId),
+            });
+          }
+        } else if (meta.rail === "creator_usd_royalty") {
           await executeAtomicLedgerTransfer({
             walletAddress,
             ownerHandle: String(meta.ownerHandle || walletAddress),
@@ -522,7 +554,37 @@ router.post("/spend", requireRingCommAuth, async (req: Request, res: Response) =
       res.status(result.status || 400).json({ ok: false, error: result.error || 'Ledger transaction rejected.' });
       return;
     }
-    res.json({ ...result.receipt, replayed: result.replayed });
+    let creatorRoyalty: any = undefined;
+    const rawCreator = String(req.body?.creatorWallet || req.body?.creatorHandle || "").trim();
+    if (!result.replayed && (txType === "game_purchase" || txType === "tip" || txType === "creator_boost") && rawCreator) {
+      const creatorW = normWallet(rawCreator.replace(/^@+/, ""));
+      const splitPct = clampCreatorSplitPct(req.body?.creatorSplitPct, txType === "game_purchase" ? 80 : 85);
+      const split = computeRoyaltySplit(amount, splitPct);
+      const royRes = await executeAtomicLedgerTransfer({
+        walletAddress: creatorW,
+        ownerHandle: rawCreator.startsWith("@") ? rawCreator.toUpperCase() : `@${rawCreator.toUpperCase()}`,
+        actorHandle: req.ringCommAuth!.sub,
+        idempotencyKey: `${idempotencyKey}:creator_royalty`,
+        txType: `${txType}_creator_royalty_usd`,
+        currency: "USD_CENTS",
+        delta: split.creatorNetCents,
+        counterpartyAccount: "INNOVA_INVA_DEFERRED_RESERVE_USD",
+      });
+      if (royRes.ok) {
+        creatorRoyalty = { creatorWallet: creatorW, ...split, creatorUsdAvailableCents: royRes.receipt?.usdAvailableCents };
+        await recordCreatorTaxReconciliation(fintechDeps, creatorW, {
+          txId: royRes.receipt?.txId || `tax_${idempotencyKey}`,
+          createdAt: new Date().toISOString(),
+          txType,
+          grossCents: split.grossCents,
+          platformFeeCents: split.platformFeeCents,
+          creatorNetCents: split.creatorNetCents,
+          rail: "INVA_SETTLED_USD",
+          referenceId: String(req.body?.gameId || req.body?.itemId || idempotencyKey),
+        });
+      }
+    }
+    res.json({ ...result.receipt, creatorRoyalty, replayed: result.replayed });
   } catch (err: any) {
     res.status(503).json({ ok: false, error: err?.message || "Ledger spend failed" });
   }
@@ -568,10 +630,24 @@ router.post("/payouts/request", requireRingCommAuth, async (req: Request, res: R
       res.status(result.status || 400).json({ ok: false, error: result.error || 'Ledger transaction rejected.' });
       return;
     }
+    const fsDb = tryFirestore();
+    const creatorAcc = fsDb ? (await fsDb.collection("ledger_accounts").doc(walletAddress).get()).data() : devAccounts.get(walletAddress);
+    let transferInfo: any = { transferId: "", mode: "sandbox_ledger", status: "queued_for_ach_settlement" };
+    if (!result.replayed && creatorAcc?.stripeConnectAccountId) {
+      transferInfo = await dispatchConnectTransfer({
+        destinationAccountId: String(creatorAcc.stripeConnectAccountId),
+        amountCents: amountUsdCents,
+        transferGroup: `innova_payout_${idempotencyKey}`,
+        idempotencyKey: `tr_${idempotencyKey}`,
+        description: `Innova Creator USD Payout for ${req.ringCommAuth!.sub}`,
+      });
+    }
     res.json({
       ...result.receipt,
-      payoutStatus: "queued_for_ach_settlement",
-      settlementRail: "USD_FIAT_ACH_TOKENIZED",
+      payoutStatus: transferInfo.status,
+      stripeTransferId: transferInfo.transferId || undefined,
+      stripeMode: transferInfo.mode,
+      settlementRail: "STRIPE_CONNECT_EXPRESS_USD_ACH",
       replayed: result.replayed,
     });
   } catch (err: any) {
@@ -622,4 +698,33 @@ router.post("/auth/verify-device", requireRingCommAuth, (req: Request, res: Resp
   res.json({ ok: true, verified: true, handle: req.ringCommAuth!.sub });
 });
 
+
+const fintechDeps: FintechWalletDeps = {
+  normWallet,
+  assertWalletOwnership,
+  tryFirestore,
+  getDevAccount: (w: string) => devAccounts.get(w),
+  upsertDevAccount: (w: string, patch: Record<string, any>) => {
+    const prev = devAccounts.get(w) || {
+      walletAddress: w, ownerHandle: patch.ownerHandle || w,
+      invaBalance: 0, usdAvailableCents: 0, usdPendingCents: 0, updatedAt: new Date().toISOString(),
+    };
+    const next = { ...prev, ...patch };
+    devAccounts.set(w, next);
+    return next;
+  },
+  getDevDailyLoad: (k: string) => devDailyInvaLoads.get(k) || 0,
+  addDevDailyLoad: (k: string, d: number) => { devDailyInvaLoads.set(k, (devDailyInvaLoads.get(k) || 0) + d); },
+  getDevTaxEntries: (w: string) => devCreatorTaxEvents.get(w) || [],
+  appendDevTaxEntry: (w: string, e: CreatorTaxEntry) => {
+    const list = devCreatorTaxEvents.get(w) || [];
+    list.push(e);
+    devCreatorTaxEvents.set(w, list);
+  },
+};
+
+router.use(createConnectRouter(fintechDeps));
+router.use(createCheckoutAndTaxRouter(fintechDeps));
+
 export default router;
+
