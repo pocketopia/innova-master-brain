@@ -48,6 +48,10 @@ const ALLOWED_ORIGIN_PATTERNS: RegExp[] = [
   /^https:\/\/innova-universal-dashboard(?:-[a-z0-9-]+)?\.vercel\.app$/i,
   /^https:\/\/archaven(?:-[a-z0-9-]+)?\.vercel\.app$/i,
   /^https:\/\/hektic-nation-network(?:-[a-z0-9-]+)?\.vercel\.app$/i,
+  /^https:\/\/mvn(?:-[a-z0-9-]+)?\.vercel\.app$/i,
+  /^https:\/\/music-video-nation(?:-[a-z0-9-]+)?\.vercel\.app$/i,
+  /^https:\/\/streamshare(?:-[a-z0-9-]+)?\.vercel\.app$/i,
+  /^(?:capacitor|https):\/\/localhost(?::\d+)?$/i,
   /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i,
 ];
 

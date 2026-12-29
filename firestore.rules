@@ -508,6 +508,7 @@ service cloud.firestore {
     match /ledger_meta/{docId} { allow read, write: if false; }
     match /processed_stripe_events/{docId} { allow read, write: if false; }
     match /ringcomm_identities/{docId} { allow read, write: if false; }
+    match /ringcomm_activations/{docId} { allow read, write: if false; }
     match /legal_consent_audits/{docId} { allow read, write: if false; }
 
 }

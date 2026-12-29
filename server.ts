@@ -1,3 +1,4 @@
+import activationRoutes from "./src/routes/activation";
 import { attachRingCommAuth, innovaStrictCorsMiddleware, requireRingCommAuth, requireMasterAdminAuth } from "./src/security/ringCommAuth";
 import { mountInnovaSecurityAndTenantIsolation } from './innovaSecurityIsolation.js';
 /**
@@ -1480,6 +1481,7 @@ mountInnovaSecurityAndTenantIsolation(app);
   // Identity routes - @USER.NAME registration, verification, profile management
   // These routes handle the decentralized identity protocol
   app.use("/api/identity", identityRoutes);
+  app.use("/api/auth/activation", activationRoutes);
   
   // Wallet routes - Cross-chain transaction routing, tips, subscriptions, purchases
   // These routes handle synchronous wallet functionality bound to @USER.NAME
