@@ -33,6 +33,9 @@ const TOKEN_TTL_SEC = 60 * 60 * 12; // 12 hours
 // Strict CORS origin allowlist (NO wildcard reflection with credentials)
 const STATIC_ALLOWED_ORIGINS = new Set<string>([
   "https://kreation-platform.vercel.app",
+  "capacitor://localhost",
+  "https://localhost",
+  "http://localhost",
   "https://innova-mvn.vercel.app",
   "https://innova-archaven.vercel.app",
   "https://innova-hektic-tv.vercel.app",

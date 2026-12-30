@@ -13,7 +13,7 @@ const ACTIVATION_BASE_URL = "https://innovaecosystems.com/activate";
 const ACTIVATION_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const HANDOFF_TTL_MS = 60 * 1000;         // 60 seconds single-use web return nonce
 
-const VALID_PLATFORMS = new Set(["kreation", "mvn", "archaven", "hektic", "streamshare"]);
+const VALID_PLATFORMS = new Set(["dashboard", "kreation", "mvn", "archaven", "hektic", "streamshare"]);
 const VALID_MODES = new Set(["web", "tv", "roku"]);
 
 interface ActivationRecord {
